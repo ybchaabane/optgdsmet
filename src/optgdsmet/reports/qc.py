@@ -87,6 +87,47 @@ def overlay_gds_on_warped(
     return overlay
 
 
+def detect_microscope_edges(warped_image: np.ndarray) -> np.ndarray:
+    """Detect microscope edges in warped GDS frame using adaptive Canny thresholds."""
+    gray = warped_image
+    if gray.ndim == 3 and gray.shape[2] in {3, 4}:
+        gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY if gray.shape[2] == 3 else cv2.COLOR_BGRA2GRAY)
+    if gray.ndim != 2:
+        raise ValueError("warped_image must be a grayscale or BGR/BGRA image")
+    if gray.dtype != np.uint8:
+        gray = np.clip(gray, 0, 255).astype(np.uint8)
+
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.sqrt(gx * gx + gy * gy)
+    high = float(np.percentile(mag, 92.0))
+    if high < 1.0:
+        high = 1.0
+    low = 0.45 * high
+    edges = cv2.Canny(blurred, threshold1=low, threshold2=high, L2gradient=True)
+    return edges
+
+
+def overlay_gds_and_edges_on_warped(
+    warped_image: np.ndarray,
+    polygons_um: list[np.ndarray],
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+    edges: np.ndarray | None = None,
+) -> np.ndarray:
+    """Render microscope edges and GDS outlines on warped image for comparison."""
+    overlay = _as_bgr(warped_image)
+    edge_mask = detect_microscope_edges(warped_image) if edges is None else edges
+    if edge_mask.shape[:2] != overlay.shape[:2]:
+        raise ValueError("edges shape must match warped image shape")
+    overlay[edge_mask > 0] = (255, 255, 0)  # cyan
+    contours = _gds_polygons_to_warp_pixels(polygons_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
+    if contours:
+        cv2.polylines(overlay, contours, isClosed=True, color=(0, 255, 255), thickness=1, lineType=cv2.LINE_AA)
+    return overlay
+
+
 def _copy_or_write_image(source: np.ndarray | Path, target_path: Path) -> Path:
     ensure_parent(target_path)
     if isinstance(source, Path):
@@ -148,6 +189,7 @@ def _html_template(
     detect_rel: str,
     warped_rel: str,
     overlay_rel: str,
+    edge_overlay_rel: str,
     residuals: dict[str, str],
 ) -> str:
     return f"""<!doctype html>
@@ -196,6 +238,10 @@ def _html_template(
     <section class=\"panel\">
       <h2>GDS Overlay on Warped Image</h2>
       <img src=\"{overlay_rel}\" alt=\"GDS overlay\" />
+    </section>
+    <section class=\"panel\">
+      <h2>Microscope Edges + GDS</h2>
+      <img src=\"{edge_overlay_rel}\" alt=\"Edge and GDS overlay\" />
     </section>
   </div>
 </body>
@@ -260,6 +306,14 @@ def generate_qc_report(
         bbox_um=meta.bbox_um,
         pixel_size_um=meta.pixel_size_um,
     )
+    edges = detect_microscope_edges(warped_image)
+    edge_overlay = overlay_gds_and_edges_on_warped(
+        warped_image,
+        polygons_um=polygons_um,
+        bbox_um=meta.bbox_um,
+        pixel_size_um=meta.pixel_size_um,
+        edges=edges,
+    )
 
     original_asset = _copy_or_write_image(image_path, assets_dir / "original.png")
     detections_asset = _copy_or_write_image(
@@ -268,6 +322,7 @@ def generate_qc_report(
     )
     warped_asset = _copy_or_write_image(warped_image, assets_dir / "warped_to_gds.png")
     gds_overlay_asset = _copy_or_write_image(gds_overlay, assets_dir / "gds_overlay.png")
+    edge_overlay_asset = _copy_or_write_image(edge_overlay, assets_dir / "gds_edges_overlay.png")
 
     residuals = _load_residual_summary(residuals_candidate if residuals_candidate.exists() else None)
 
@@ -276,6 +331,7 @@ def generate_qc_report(
         detect_rel=detections_asset.relative_to(report_dir).as_posix(),
         warped_rel=warped_asset.relative_to(report_dir).as_posix(),
         overlay_rel=gds_overlay_asset.relative_to(report_dir).as_posix(),
+        edge_overlay_rel=edge_overlay_asset.relative_to(report_dir).as_posix(),
         residuals=residuals,
     )
     ensure_parent(out_html)

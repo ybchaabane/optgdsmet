@@ -29,6 +29,7 @@ from optgdsmet.registration.alignment import (
     compute_bbox_from_gds_points,
     estimate_affine_ransac,
     estimate_pixel_size_um,
+    estimate_registration_auto_model,
     load_fiducials_csv,
     match_fiducials,
     points_apply_transform,
@@ -36,9 +37,13 @@ from optgdsmet.registration.alignment import (
     split_inlier_outlier_indices,
     warp_image_to_gds,
 )
-from optgdsmet.reports.qc import generate_qc_report
-from optgdsmet.vision.fiducials import annotate_fiducials, detect_fiducials
-from optgdsmet.vision.microscope import load_microscope_image
+from optgdsmet.reports.qc import (
+    detect_microscope_edges,
+    generate_qc_report,
+    overlay_gds_and_edges_on_warped,
+)
+from optgdsmet.vision.fiducials import annotate_fiducials, detect_fiducials, refine_fiducial_centers
+from optgdsmet.vision.microscope import auto_correct_microscope_image, load_microscope_image
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -73,6 +78,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Optional fraction [0,1) of bottom rows to zero before detect/register/warp.",
+    )
+    run_parser.add_argument(
+        "--auto-correct-image",
+        action="store_true",
+        help="Apply deterministic image auto-correction before detection/registration.",
+    )
+    run_parser.add_argument(
+        "--local-refine-fiducials",
+        action="store_true",
+        help="Refine matched fiducial centers locally before fitting transform.",
+    )
+    run_parser.add_argument(
+        "--registration-model",
+        type=str,
+        choices=["affine", "similarity", "auto"],
+        default="affine",
+        help="Registration model selection.",
     )
     run_parser.add_argument(
         "--skip-printed-gds",
@@ -183,6 +205,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Ignore detections in bottom fraction of image (e.g. SEM footer).",
     )
+    detect_parser.add_argument(
+        "--auto-correct-image",
+        action="store_true",
+        help="Apply deterministic image auto-correction before detection.",
+    )
 
     register_parser = subparsers.add_parser(
         "register",
@@ -250,6 +277,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=100,
         help="Max iterations for ECC refinement.",
+    )
+    register_parser.add_argument(
+        "--auto-correct-image",
+        action="store_true",
+        help="Apply deterministic image auto-correction before warping/refinement.",
+    )
+    register_parser.add_argument(
+        "--local-refine-fiducials",
+        action="store_true",
+        help="Refine matched fiducial centers locally before fitting transform.",
+    )
+    register_parser.add_argument(
+        "--registration-model",
+        type=str,
+        choices=["affine", "similarity", "auto"],
+        default="affine",
+        help="Registration model selection.",
     )
 
     qc_parser = subparsers.add_parser(
@@ -641,10 +685,21 @@ def main(argv: list[str] | None = None) -> int:
         # 1) Detect fiducials in image
         logger.info("Step 1/6: detect fiducials")
         image_raw = load_microscope_image(args.image)
-        image = _apply_pre_crop_bottom(image_raw, args.pre_crop_bottom_frac)
+        image_base = _apply_pre_crop_bottom(image_raw, args.pre_crop_bottom_frac)
+        image = image_base
+        preprocess_meta: dict[str, float] = {}
+        if args.auto_correct_image:
+            corr = auto_correct_microscope_image(image)
+            image = corr.image
+            preprocess_meta = corr.metadata
         preproc_path = out_dir / "image_preprocessed.png"
         if not cv2.imwrite(str(preproc_path), image):
             raise ValueError(f"Failed to write preprocessed image debug file: {preproc_path}")
+        if preprocess_meta:
+            (out_dir / "image_preprocess_metadata.json").write_text(
+                json.dumps(preprocess_meta, indent=2),
+                encoding="utf-8",
+            )
         detect_cfg = FiducialSpec(
             expected_size_px=cfg.fiducial_spec.expected_size_px,
             search_radius_px=cfg.fiducial_spec.search_radius_px,
@@ -723,13 +778,38 @@ def main(argv: list[str] | None = None) -> int:
                 f"inside_fraction={frac_inside:.2f}, bbox_um={ingested_bbox}"
             )
         matched = match_fiducials(px_table, gds_table, method="auto", gate=0.75)
-        fit = estimate_affine_ransac(
-            matched.image_px,
-            matched.gds_um,
-            ids=matched.ids,
-            ransac_reproj_threshold_um=0.6,
-            model="affine",
-        )
+        matched_image_px = matched.image_px
+        if args.local_refine_fiducials:
+            refine_window = max(21, int(round(1.35 * cfg.fiducial_spec.expected_size_px)))
+            matched_image_px = refine_fiducial_centers(
+                image=image,
+                initial_points_px=matched.image_px,
+                window_size_px=refine_window,
+            )
+            refined_csv = out_dir / "fiducials_px_refined.csv"
+            with refined_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "x_px", "y_px"])
+                for fid, point in zip(matched.ids, matched_image_px, strict=False):
+                    writer.writerow([fid, f"{point[0]:.6f}", f"{point[1]:.6f}"])
+
+        if args.registration_model == "auto":
+            fit, selected_model = estimate_registration_auto_model(
+                matched_image_px,
+                matched.gds_um,
+                ids=matched.ids,
+                ransac_reproj_threshold_um=0.6,
+            )
+        else:
+            fit = estimate_affine_ransac(
+                matched_image_px,
+                matched.gds_um,
+                ids=matched.ids,
+                ransac_reproj_threshold_um=0.6,
+                model=args.registration_model,
+            )
+            selected_model = args.registration_model
+        logger.info("Registration model used: %s", selected_model)
         inlier_idx, outlier_idx = split_inlier_outlier_indices(fit.inlier_mask)
         logger.info("Registration inliers=%d outliers=%d", len(inlier_idx), len(outlier_idx))
 
@@ -741,8 +821,8 @@ def main(argv: list[str] | None = None) -> int:
                 writer.writerow(
                     [
                         matched.ids[i],
-                        f"{matched.image_px[i, 0]:.6f}",
-                        f"{matched.image_px[i, 1]:.6f}",
+                        f"{matched_image_px[i, 0]:.6f}",
+                        f"{matched_image_px[i, 1]:.6f}",
                         f"{matched.gds_um[i, 0]:.6f}",
                         f"{matched.gds_um[i, 1]:.6f}",
                     ]
@@ -777,10 +857,10 @@ def main(argv: list[str] | None = None) -> int:
             pixel_size_um,
             cfg_pixel_size_um,
         )
-        warped = warp_image_to_gds(image, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
+        warped = warp_image_to_gds(image_base, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
         _render_warped_fiducials_debug(
             warped_image=warped.warped_image,
-            image_points_px=matched.image_px,
+            image_points_px=matched_image_px,
             gds_points_um=matched.gds_um,
             transform_px_to_um=fit.transform_px_to_um,
             bbox_um=bbox_um,
@@ -788,15 +868,20 @@ def main(argv: list[str] | None = None) -> int:
             out_path=out_dir / "warped_fiducials_debug.png",
         )
         bbox_full_um = _expanded_bbox_with_image_footprint(
-            image_shape_hw=(image.shape[0], image.shape[1]),
+            image_shape_hw=(image_base.shape[0], image_base.shape[1]),
             transform_px_to_um=fit.transform_px_to_um,
             bbox_um=bbox_um,
             margin_um=1.0,
         )
-        warped_full = warp_image_to_gds(image, fit.transform_px_to_um, bbox_um=bbox_full_um, pixel_size_um=pixel_size_um)
+        warped_full = warp_image_to_gds(
+            image_base,
+            fit.transform_px_to_um,
+            bbox_um=bbox_full_um,
+            pixel_size_um=pixel_size_um,
+        )
         _render_warped_fiducials_debug(
             warped_image=warped_full.warped_image,
-            image_points_px=matched.image_px,
+            image_points_px=matched_image_px,
             gds_points_um=matched.gds_um,
             transform_px_to_um=fit.transform_px_to_um,
             bbox_um=bbox_full_um,
@@ -804,8 +889,8 @@ def main(argv: list[str] | None = None) -> int:
             out_path=out_dir / "warped_fiducials_debug_full.png",
         )
         _render_image_fiducials_debug(
-            image=image,
-            image_points_px=matched.image_px,
+            image=image_base,
+            image_points_px=matched_image_px,
             gds_points_um=matched.gds_um,
             transform_px_to_um=fit.transform_px_to_um,
             out_path=out_dir / "image_fiducials_debug.png",
@@ -825,6 +910,7 @@ def main(argv: list[str] | None = None) -> int:
             "rms_um": fit.residuals.rms_um,
             "inlier_count": int(np.sum(fit.inlier_mask)),
             "num_points": int(len(matched.ids)),
+            "registration_model": selected_model,
             "pixel_size_um": float(pixel_size_um),
             "bbox_um": {
                 "xmin": bbox_um[0],
@@ -868,8 +954,8 @@ def main(argv: list[str] | None = None) -> int:
                 writer.writerow(
                     [
                         fid,
-                        f"{matched.image_px[i, 0]:.6f}",
-                        f"{matched.image_px[i, 1]:.6f}",
+                        f"{matched_image_px[i, 0]:.6f}",
+                        f"{matched_image_px[i, 1]:.6f}",
                         f"{matched.gds_um[i, 0]:.6f}",
                         f"{matched.gds_um[i, 1]:.6f}",
                         f"{fit.residuals.predicted_um[i, 0]:.6f}",
@@ -885,6 +971,20 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Failed to write warped image: {warped_path}")
         if not cv2.imwrite(str(warped_full_path), warped_full.warped_image):
             raise ValueError(f"Failed to write full warped image: {warped_full_path}")
+        edges_mask_path = out_dir / "warped_edges.png"
+        edges_overlay_path = out_dir / "gds_edges_overlay.png"
+        warped_edges = detect_microscope_edges(warped_full.warped_image)
+        if not cv2.imwrite(str(edges_mask_path), warped_edges):
+            raise ValueError(f"Failed to write warped edge mask: {edges_mask_path}")
+        edges_overlay = overlay_gds_and_edges_on_warped(
+            warped_full.warped_image,
+            polygons_um=ingested_polys,
+            bbox_um=bbox_full_um,
+            pixel_size_um=pixel_size_um,
+            edges=warped_edges,
+        )
+        if not cv2.imwrite(str(edges_overlay_path), edges_overlay):
+            raise ValueError(f"Failed to write edges overlay image: {edges_overlay_path}")
 
         _save_residual_quiver(
             residual_plot_path,
@@ -958,6 +1058,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"gds_ingested.png: {ingested_png}")
         print(f"gds_ingested_with_fiducials.png: {out_dir / 'gds_ingested_with_fiducials.png'}")
         print(f"warped_to_gds_full.png: {warped_full_path}")
+        print(f"warped_edges.png: {edges_mask_path}")
+        print(f"gds_edges_overlay.png: {edges_overlay_path}")
         print(f"warped_fiducials_debug.png: {out_dir / 'warped_fiducials_debug.png'}")
         print(f"warped_fiducials_debug_full.png: {out_dir / 'warped_fiducials_debug_full.png'}")
         print(f"image_fiducials_debug.png: {out_dir / 'image_fiducials_debug.png'}")
@@ -1011,6 +1113,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "detect-fiducials":
         image = load_microscope_image(args.image)
+        if args.auto_correct_image:
+            image = auto_correct_microscope_image(image).image
         config = FiducialSpec(
             expected_size_px=args.expected_size_px,
             search_radius_px=args.search_radius_px,
@@ -1057,7 +1161,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "register":
         logger.info("Registering image to GDS using fiducials")
-        image = load_microscope_image(args.image)
+        image_base = load_microscope_image(args.image)
+        image = image_base
+        preprocess_meta: dict[str, float] = {}
+        if args.auto_correct_image:
+            corr = auto_correct_microscope_image(image)
+            image = corr.image
+            preprocess_meta = corr.metadata
         px_table = load_fiducials_csv(args.fiducials_px)
         gds_table = load_fiducials_csv(args.fiducials_gds)
         if args.gds is not None:
@@ -1076,14 +1186,32 @@ def main(argv: list[str] | None = None) -> int:
             method=args.match_method,
             gate=args.match_gate,
         )
+        matched_image_px = matched.image_px
+        if args.local_refine_fiducials:
+            refine_window = 121
+            matched_image_px = refine_fiducial_centers(
+                image=image,
+                initial_points_px=matched.image_px,
+                window_size_px=refine_window,
+            )
 
-        fit = estimate_affine_ransac(
-            matched.image_px,
-            matched.gds_um,
-            ids=matched.ids,
-            ransac_reproj_threshold_um=args.ransac_threshold_um,
-            model="affine",
-        )
+        if args.registration_model == "auto":
+            fit, selected_model = estimate_registration_auto_model(
+                matched_image_px,
+                matched.gds_um,
+                ids=matched.ids,
+                ransac_reproj_threshold_um=args.ransac_threshold_um,
+            )
+        else:
+            fit = estimate_affine_ransac(
+                matched_image_px,
+                matched.gds_um,
+                ids=matched.ids,
+                ransac_reproj_threshold_um=args.ransac_threshold_um,
+                model=args.registration_model,
+            )
+            selected_model = args.registration_model
+        logger.info("Registration model used: %s", selected_model)
         inlier_idx, outlier_idx = split_inlier_outlier_indices(fit.inlier_mask)
         pixel_size_um = (
             args.output_pixel_size_um
@@ -1123,7 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             logger.info("ECC correlation coefficient: %.6f", ecc_cc if np.isfinite(ecc_cc) else float("nan"))
 
-        warped = warp_image_to_gds(image, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
+        warped = warp_image_to_gds(image_base, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
 
         out_dir = args.out_dir
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1140,6 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
             "rms_um": fit.residuals.rms_um,
             "inlier_count": int(np.sum(fit.inlier_mask)),
             "num_points": int(len(matched.ids)),
+            "registration_model": selected_model,
             "pixel_size_um": float(pixel_size_um),
             "bbox_um": {
                 "xmin": bbox_um[0],
@@ -1173,8 +1302,8 @@ def main(argv: list[str] | None = None) -> int:
                 writer.writerow(
                     [
                         fid,
-                        f"{matched.image_px[i, 0]:.6f}",
-                        f"{matched.image_px[i, 1]:.6f}",
+                        f"{matched_image_px[i, 0]:.6f}",
+                        f"{matched_image_px[i, 1]:.6f}",
                         f"{matched.gds_um[i, 0]:.6f}",
                         f"{matched.gds_um[i, 1]:.6f}",
                         f"{fit.residuals.predicted_um[i, 0]:.6f}",
@@ -1194,12 +1323,18 @@ def main(argv: list[str] | None = None) -> int:
                 writer.writerow(
                     [
                         matched.ids[i],
-                        f"{matched.image_px[i, 0]:.6f}",
-                        f"{matched.image_px[i, 1]:.6f}",
+                        f"{matched_image_px[i, 0]:.6f}",
+                        f"{matched_image_px[i, 1]:.6f}",
                         f"{matched.gds_um[i, 0]:.6f}",
                         f"{matched.gds_um[i, 1]:.6f}",
                     ]
                 )
+
+        if preprocess_meta:
+            (out_dir / "image_preprocess_metadata.json").write_text(
+                json.dumps(preprocess_meta, indent=2),
+                encoding="utf-8",
+            )
 
         if not cv2.imwrite(str(warped_path), warped.warped_image):
             raise ValueError(f"Failed to write warped image: {warped_path}")

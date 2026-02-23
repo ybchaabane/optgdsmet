@@ -362,6 +362,53 @@ def estimate_affine_ransac(
     return RegistrationFit(transform_px_to_um=transform, inlier_mask=inlier_mask, residuals=summary)
 
 
+def estimate_registration_auto_model(
+    image_points_px: np.ndarray,
+    gds_points_um: np.ndarray,
+    ids: list[str] | None = None,
+    ransac_reproj_threshold_um: float = 0.6,
+    confidence: float = 0.99,
+    max_iters: int = 5000,
+) -> tuple[RegistrationFit, str]:
+    """Estimate registration and select model automatically."""
+    src = np.asarray(image_points_px, dtype=np.float64)
+    if src.shape[0] <= 3:
+        # With 3 fiducials, similarity is usually physically preferable and less
+        # likely to overfit corner-center noise.
+        fit = estimate_affine_ransac(
+            image_points_px=image_points_px,
+            gds_points_um=gds_points_um,
+            ids=ids,
+            ransac_reproj_threshold_um=ransac_reproj_threshold_um,
+            confidence=confidence,
+            max_iters=max_iters,
+            model="similarity",
+        )
+        return fit, "similarity"
+
+    fit_similarity = estimate_affine_ransac(
+        image_points_px=image_points_px,
+        gds_points_um=gds_points_um,
+        ids=ids,
+        ransac_reproj_threshold_um=ransac_reproj_threshold_um,
+        confidence=confidence,
+        max_iters=max_iters,
+        model="similarity",
+    )
+    fit_affine = estimate_affine_ransac(
+        image_points_px=image_points_px,
+        gds_points_um=gds_points_um,
+        ids=ids,
+        ransac_reproj_threshold_um=ransac_reproj_threshold_um,
+        confidence=confidence,
+        max_iters=max_iters,
+        model="affine",
+    )
+    if fit_affine.residuals.rms_um + 1e-9 < fit_similarity.residuals.rms_um:
+        return fit_affine, "affine"
+    return fit_similarity, "similarity"
+
+
 def split_inlier_outlier_indices(inlier_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return integer indices of inliers and outliers."""
     mask = np.asarray(inlier_mask).astype(bool).reshape(-1)

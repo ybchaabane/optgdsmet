@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 from optgdsmet.config import FiducialSpec
-from optgdsmet.vision.fiducials import detect_fiducials
+from optgdsmet.vision.fiducials import detect_fiducials, refine_fiducial_centers
 from optgdsmet.vision.synthetic import generate_synthetic_fiducial_image
 
 
@@ -80,3 +80,21 @@ def test_detect_fiducials_corner_mode_restricts_to_three_corner_marks() -> None:
         dists = np.hypot(detected_points[:, 0] - tx, detected_points[:, 1] - ty)
         worst = max(worst, float(np.min(dists)))
     assert worst < 3.0
+
+
+def test_refine_fiducial_centers_improves_initial_guesses() -> None:
+    """Local refinement should move guesses closer to synthetic fiducial centers."""
+    truth = np.array([(80.0, 70.0), (210.0, 100.0), (150.0, 190.0)], dtype=np.float64)
+    image = generate_synthetic_fiducial_image(
+        image_shape=(280, 320),
+        centers_px=[tuple(p) for p in truth],
+        box_size_px=44,
+        cross_thickness_px=4,
+        noise_sigma=1.2,
+    )
+    guesses = truth + np.array([[4.2, -3.3], [-3.6, 3.8], [2.7, 2.9]], dtype=np.float64)
+    refined = refine_fiducial_centers(image, guesses, window_size_px=61)
+
+    err_before = np.mean(np.linalg.norm(guesses - truth, axis=1))
+    err_after = np.mean(np.linalg.norm(refined - truth, axis=1))
+    assert err_after < err_before

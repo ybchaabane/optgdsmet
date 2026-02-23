@@ -38,6 +38,13 @@ def _to_grayscale(image: np.ndarray) -> np.ndarray:
     raise ValueError("image must be a 2D grayscale or 3/4-channel array")
 
 
+def _to_uint8_gray(image: np.ndarray) -> np.ndarray:
+    gray = _to_grayscale(image)
+    if gray.dtype != np.uint8:
+        gray = np.clip(gray, 0, 255).astype(np.uint8)
+    return gray
+
+
 def _quadratic_subpixel_peak(profile: np.ndarray, index: int) -> float:
     if index <= 0 or index >= profile.size - 1:
         return float(index)
@@ -263,9 +270,7 @@ def detect_fiducials(image: np.ndarray, config: FiducialSpec) -> list[FiducialDe
     if not (0.0 <= config.exclude_bottom_frac < 1.0):
         raise ValueError("config.exclude_bottom_frac must be in [0, 1).")
 
-    gray = _to_grayscale(image)
-    if gray.dtype != np.uint8:
-        gray = np.clip(gray, 0, 255).astype(np.uint8)
+    gray = _to_uint8_gray(image)
     target_count = 3 if (config.corner_mode == "tl_bl_br" and config.expected_count <= 0) else config.expected_count
     relaxed_scores: list[float] = [config.min_score]
     if target_count and target_count > 0:
@@ -306,6 +311,40 @@ def detect_fiducials(image: np.ndarray, config: FiducialSpec) -> list[FiducialDe
         FiducialDetection(x_px=p.x_px, y_px=p.y_px, score=p.score, bbox_px=p.bbox_px)
         for p in picked
     ]
+
+
+def refine_fiducial_centers(
+    image: np.ndarray,
+    initial_points_px: np.ndarray,
+    window_size_px: int,
+) -> np.ndarray:
+    """Refine fiducial centers from initial guesses using local cross profiles."""
+    if window_size_px < 9:
+        raise ValueError("window_size_px must be >= 9")
+    points = np.asarray(initial_points_px, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError("initial_points_px must be an Nx2 array.")
+
+    gray = _to_uint8_gray(image)
+    h, w = gray.shape
+    half = int(round(window_size_px / 2))
+    refined = points.copy()
+
+    for i, (x, y) in enumerate(points):
+        cx = int(round(x))
+        cy = int(round(y))
+        x0 = max(0, cx - half)
+        y0 = max(0, cy - half)
+        x1 = min(w, cx + half + 1)
+        y1 = min(h, cy + half + 1)
+        if (x1 - x0) < 9 or (y1 - y0) < 9:
+            continue
+        roi = gray[y0:y1, x0:x1]
+        rx, ry, _ = _estimate_cross_center_subpixel(roi)
+        refined[i, 0] = float(x0 + rx)
+        refined[i, 1] = float(y0 + ry)
+
+    return refined
 
 
 def annotate_fiducials(image: np.ndarray, detections: list[FiducialDetection]) -> np.ndarray:

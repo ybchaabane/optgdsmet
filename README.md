@@ -111,6 +111,15 @@ uv run python -m optgdsmet measure-cd \
   - Tune `--expected-size-px` and `--min-score` (start near `100` and `0.40` for the included SEM example).
 - ECC refinement:
   - `register --ecc-refine --gds <design.gds> --ecc-iterations 120`
+- Automated image correction:
+  - `run --auto-correct-image` and `register --auto-correct-image`
+  - Writes `image_preprocess_metadata.json` with correction stats.
+- Local fiducial refinement:
+  - `run --local-refine-fiducials` and `register --local-refine-fiducials`
+  - Writes refined fiducials to `fiducials_px_refined.csv` (run).
+- Registration model control:
+  - `--registration-model affine|similarity|auto`
+  - `auto` selects a model deterministically from correspondence quality.
 - Local bias map in compare:
   - `gds-compare --local-bias-tile-um 20.0` outputs `local_bias_map.csv` and `local_bias_map.png`.
 

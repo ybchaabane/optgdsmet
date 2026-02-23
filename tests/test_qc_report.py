@@ -9,7 +9,7 @@ import cv2
 import gdstk
 import numpy as np
 
-from optgdsmet.reports.qc import generate_qc_report
+from optgdsmet.reports.qc import detect_microscope_edges, generate_qc_report
 
 
 def test_generate_qc_report_writes_html_and_assets(tmp_path: Path) -> None:
@@ -55,9 +55,21 @@ def test_generate_qc_report_writes_html_and_assets(tmp_path: Path) -> None:
     assert "Detections Overlay" in html
     assert "Warped Image (GDS Frame)" in html
     assert "GDS Overlay on Warped Image" in html
+    assert "Microscope Edges + GDS" in html
 
     assets_dir = out_dir / "qc_report_assets"
     assert (assets_dir / "original.png").exists()
     assert (assets_dir / "detections_overlay.png").exists()
     assert (assets_dir / "warped_to_gds.png").exists()
     assert (assets_dir / "gds_overlay.png").exists()
+    assert (assets_dir / "gds_edges_overlay.png").exists()
+
+
+def test_detect_microscope_edges_finds_simple_boundary() -> None:
+    """Edge detector should return non-empty mask on a high-contrast boundary."""
+    img = np.full((120, 120), 30, dtype=np.uint8)
+    img[30:90, 30:90] = 200
+    edges = detect_microscope_edges(img)
+    assert edges.shape == img.shape
+    assert edges.dtype == np.uint8
+    assert int(np.sum(edges > 0)) > 0

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from optgdsmet.registration.alignment import estimate_affine_ransac, points_apply_transform
+from optgdsmet.registration.alignment import (
+    estimate_affine_ransac,
+    estimate_registration_auto_model,
+    points_apply_transform,
+)
 
 
 def test_affine_ransac_recovers_known_transform() -> None:
@@ -44,3 +48,21 @@ def test_affine_ransac_recovers_known_transform() -> None:
         np.sqrt(np.mean(np.sum((predicted[fit.inlier_mask] - dst_clean[fit.inlier_mask]) ** 2, axis=1)))
     )
     assert inlier_rms < 0.2
+
+
+def test_auto_model_prefers_similarity_with_three_points() -> None:
+    """Auto model selection should use similarity when only three correspondences exist."""
+    src = np.array([[10.0, 10.0], [10.0, 60.0], [90.0, 60.0]], dtype=np.float64)
+    true = np.array(
+        [
+            [0.08, -0.002, 4.0],
+            [0.002, 0.08, 12.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    dst = points_apply_transform(src, true)
+    fit, model = estimate_registration_auto_model(src, dst)
+    assert model == "similarity"
+    pred = points_apply_transform(src, fit.transform_px_to_um)
+    assert float(np.max(np.linalg.norm(pred - dst, axis=1))) < 1e-3
