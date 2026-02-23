@@ -34,6 +34,7 @@ from optgdsmet.registration.alignment import (
     match_fiducials,
     points_apply_transform,
     refine_affine_with_ecc,
+    refine_transform_weighted,
     split_inlier_outlier_indices,
     warp_image_to_gds,
 )
@@ -42,7 +43,12 @@ from optgdsmet.reports.qc import (
     generate_qc_report,
     overlay_gds_and_edges_on_warped,
 )
-from optgdsmet.vision.fiducials import annotate_fiducials, detect_fiducials, refine_fiducial_centers
+from optgdsmet.vision.fiducials import (
+    annotate_fiducials,
+    detect_fiducials,
+    extract_fiducial_geometry,
+    refine_fiducial_centers,
+)
 from optgdsmet.vision.microscope import auto_correct_microscope_image, load_microscope_image
 
 
@@ -95,6 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["affine", "similarity", "auto"],
         default="affine",
         help="Registration model selection.",
+    )
+    run_parser.add_argument(
+        "--weighted-refine",
+        action="store_true",
+        help="Apply weighted robust transform refinement using fiducial quality scores.",
     )
     run_parser.add_argument(
         "--skip-printed-gds",
@@ -307,6 +318,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="affine",
         help="Registration model selection.",
     )
+    register_parser.add_argument(
+        "--weighted-refine",
+        action="store_true",
+        help="Apply weighted robust transform refinement using fiducial quality scores.",
+    )
 
     qc_parser = subparsers.add_parser(
         "qc-report",
@@ -512,6 +528,26 @@ def _save_residual_quiver(
     plt.close(fig)
 
 
+def _load_fiducial_scores(path: Path) -> dict[str, float]:
+    """Load fiducial confidence scores from detection CSV."""
+    if not path.exists():
+        return {}
+    out: dict[str, float] = {}
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None or "id" not in reader.fieldnames or "score" not in reader.fieldnames:
+            return {}
+        for row in reader:
+            fid = str(row.get("id", "")).strip()
+            if not fid:
+                continue
+            try:
+                out[fid] = float(row["score"])
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
 def _apply_pre_crop_bottom(image: np.ndarray, frac: float) -> np.ndarray:
     """Zero out bottom fraction of image rows (e.g., SEM footer area)."""
     if not (0.0 <= frac < 1.0):
@@ -657,6 +693,29 @@ def _expanded_bbox_with_image_footprint(
     return (xmin, ymin, xmax, ymax)
 
 
+def _map_image_corners_um(image_shape_hw: tuple[int, int], transform_px_to_um: np.ndarray) -> np.ndarray:
+    """Map image rectangle corners into GDS coordinates."""
+    h, w = image_shape_hw
+    corners = np.array(
+        [
+            [0.0, 0.0],
+            [max(0.0, w - 1.0), 0.0],
+            [max(0.0, w - 1.0), max(0.0, h - 1.0)],
+            [0.0, max(0.0, h - 1.0)],
+        ],
+        dtype=np.float64,
+    )
+    return points_apply_transform(corners, transform_px_to_um)
+
+
+def _polygon_signed_area(points: np.ndarray) -> float:
+    """Compute signed area for a closed polygon vertex sequence."""
+    pts = np.asarray(points, dtype=np.float64)
+    x = pts[:, 0]
+    y = pts[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
 def main(argv: list[str] | None = None) -> int:
     """Execute CLI and return process status code."""
     parser = build_parser()
@@ -749,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         detections = detect_fiducials(image, config=detect_cfg)
         fiducials_px_csv = out_dir / "fiducials_px.csv"
+        detection_ids: list[str] = []
         with fiducials_px_csv.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(["id", "x_px", "y_px", "score", "bbox_x", "bbox_y", "bbox_w", "bbox_h"])
@@ -757,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
                     fid_id = ["TL", "BL", "BR"][index]
                 else:
                     fid_id = f"F{index + 1}"
+                detection_ids.append(fid_id)
                 writer.writerow(
                     [
                         fid_id,
@@ -767,6 +828,41 @@ def main(argv: list[str] | None = None) -> int:
                         det.bbox_px[1],
                         det.bbox_px[2],
                         det.bbox_px[3],
+                    ]
+                )
+        geometry = extract_fiducial_geometry(image, detections, ids=detection_ids)
+        geometry_csv = out_dir / "fiducial_geometry.csv"
+        with geometry_csv.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "id",
+                    "cross_x_px",
+                    "cross_y_px",
+                    "box_x_px",
+                    "box_y_px",
+                    "offset_x_px",
+                    "offset_y_px",
+                    "box_w_px",
+                    "box_h_px",
+                    "score",
+                    "local_contrast",
+                ]
+            )
+            for g in geometry:
+                writer.writerow(
+                    [
+                        g.id,
+                        f"{g.cross_x_px:.6f}",
+                        f"{g.cross_y_px:.6f}",
+                        f"{g.box_x_px:.6f}",
+                        f"{g.box_y_px:.6f}",
+                        f"{g.offset_x_px:.6f}",
+                        f"{g.offset_y_px:.6f}",
+                        g.box_w_px,
+                        g.box_h_px,
+                        f"{g.score:.6f}",
+                        f"{g.local_contrast:.6f}",
                     ]
                 )
 
@@ -846,6 +942,53 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.registration_model,
             )
             selected_model = args.registration_model
+        base_fit = fit
+        if args.weighted_refine and matched_image_px.shape[0] <= 3:
+            logger.warning("Skipping --weighted-refine for %d fiducials (requires >3 for stability).", matched_image_px.shape[0])
+        elif args.weighted_refine:
+            geom_map = {g.id: g for g in geometry}
+            weights = np.array(
+                [
+                    max(0.1, geom_map.get(fid, geometry[0]).score) * (0.5 + geom_map.get(fid, geometry[0]).local_contrast)
+                    if geometry
+                    else 1.0
+                    for fid in matched.ids
+                ],
+                dtype=np.float64,
+            )
+            refined_fit = refine_transform_weighted(
+                matched_image_px,
+                matched.gds_um,
+                initial_transform_px_to_um=base_fit.transform_px_to_um,
+                weights=weights,
+                model=selected_model,
+                huber_scale_um=0.6,
+                ids=matched.ids,
+            )
+            # Safety gate: reject refined transforms that mirror or diverge too far.
+            corners_before = _map_image_corners_um(
+                (image_overlay.shape[0], image_overlay.shape[1]),
+                base_fit.transform_px_to_um,
+            )
+            corners_after = _map_image_corners_um(
+                (image_overlay.shape[0], image_overlay.shape[1]),
+                refined_fit.transform_px_to_um,
+            )
+            area_before = _polygon_signed_area(corners_before)
+            area_after = _polygon_signed_area(corners_after)
+            corner_shift_um = float(np.mean(np.linalg.norm(corners_after - corners_before, axis=1)))
+            if area_before * area_after <= 0.0 or corner_shift_um > 25.0 or refined_fit.residuals.rms_um > base_fit.residuals.rms_um:
+                logger.warning(
+                    "Rejecting weighted refinement (chirality/shift/rms guard): area_before=%.3f area_after=%.3f corner_shift=%.3f um rms_before=%.4f rms_after=%.4f",
+                    area_before,
+                    area_after,
+                    corner_shift_um,
+                    base_fit.residuals.rms_um,
+                    refined_fit.residuals.rms_um,
+                )
+                fit = base_fit
+            else:
+                fit = refined_fit
         logger.info("Registration model used: %s", selected_model)
         inlier_idx, outlier_idx = split_inlier_outlier_indices(fit.inlier_mask)
         logger.info("Registration inliers=%d outliers=%d", len(inlier_idx), len(outlier_idx))
@@ -948,6 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
             "inlier_count": int(np.sum(fit.inlier_mask)),
             "num_points": int(len(matched.ids)),
             "registration_model": selected_model,
+            "weighted_refine": bool(args.weighted_refine),
             "pixel_size_um": float(pixel_size_um),
             "bbox_um": {
                 "xmin": bbox_um[0],
@@ -1099,6 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"residuals.csv: {residuals_path}")
         print(f"qc_report.html: {qc_report}")
         print(f"gds_ingested.png: {ingested_png}")
+        print(f"fiducial_geometry.csv: {geometry_csv}")
         print(f"gds_ingested_with_fiducials.png: {out_dir / 'gds_ingested_with_fiducials.png'}")
         print(f"warped_to_gds_full.png: {warped_full_path}")
         print(f"warped_edges.png: {edges_mask_path}")
@@ -1220,6 +1365,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             image_overlay = overlay_corr.image
         px_table = load_fiducials_csv(args.fiducials_px)
+        score_map = _load_fiducial_scores(args.fiducials_px)
         gds_table = load_fiducials_csv(args.fiducials_gds)
         if args.gds is not None:
             polys = read_gds_polygons(args.gds)
@@ -1262,6 +1408,37 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.registration_model,
             )
             selected_model = args.registration_model
+        base_fit = fit
+        if args.weighted_refine and matched_image_px.shape[0] <= 3:
+            logger.warning("Skipping --weighted-refine for %d fiducials (requires >3 for stability).", matched_image_px.shape[0])
+        elif args.weighted_refine:
+            weights = np.array([max(0.1, score_map.get(fid, 0.5)) for fid in matched.ids], dtype=np.float64)
+            refined_fit = refine_transform_weighted(
+                matched_image_px,
+                matched.gds_um,
+                initial_transform_px_to_um=base_fit.transform_px_to_um,
+                weights=weights,
+                model=selected_model,
+                huber_scale_um=args.ransac_threshold_um,
+                ids=matched.ids,
+            )
+            corners_before = _map_image_corners_um((image_overlay.shape[0], image_overlay.shape[1]), base_fit.transform_px_to_um)
+            corners_after = _map_image_corners_um((image_overlay.shape[0], image_overlay.shape[1]), refined_fit.transform_px_to_um)
+            area_before = _polygon_signed_area(corners_before)
+            area_after = _polygon_signed_area(corners_after)
+            corner_shift_um = float(np.mean(np.linalg.norm(corners_after - corners_before, axis=1)))
+            if area_before * area_after <= 0.0 or corner_shift_um > 25.0 or refined_fit.residuals.rms_um > base_fit.residuals.rms_um:
+                logger.warning(
+                    "Rejecting weighted refinement (chirality/shift/rms guard): area_before=%.3f area_after=%.3f corner_shift=%.3f um rms_before=%.4f rms_after=%.4f",
+                    area_before,
+                    area_after,
+                    corner_shift_um,
+                    base_fit.residuals.rms_um,
+                    refined_fit.residuals.rms_um,
+                )
+                fit = base_fit
+            else:
+                fit = refined_fit
         logger.info("Registration model used: %s", selected_model)
         inlier_idx, outlier_idx = split_inlier_outlier_indices(fit.inlier_mask)
         pixel_size_um = (
@@ -1320,6 +1497,7 @@ def main(argv: list[str] | None = None) -> int:
             "inlier_count": int(np.sum(fit.inlier_mask)),
             "num_points": int(len(matched.ids)),
             "registration_model": selected_model,
+            "weighted_refine": bool(args.weighted_refine),
             "pixel_size_um": float(pixel_size_um),
             "bbox_um": {
                 "xmin": bbox_um[0],

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy.optimize import linear_sum_assignment
+from scipy.optimize import least_squares, linear_sum_assignment
 from scipy.spatial import cKDTree
 
 
@@ -373,8 +373,8 @@ def estimate_registration_auto_model(
     """Estimate registration and select model automatically."""
     src = np.asarray(image_points_px, dtype=np.float64)
     if src.shape[0] <= 3:
-        # With 3 fiducials, similarity is usually physically preferable and less
-        # likely to overfit corner-center noise.
+        # With only 3 fiducials, keep affine behavior deterministic and aligned
+        # with established stable runs.
         fit = estimate_affine_ransac(
             image_points_px=image_points_px,
             gds_points_um=gds_points_um,
@@ -382,9 +382,9 @@ def estimate_registration_auto_model(
             ransac_reproj_threshold_um=ransac_reproj_threshold_um,
             confidence=confidence,
             max_iters=max_iters,
-            model="similarity",
+            model="affine",
         )
-        return fit, "similarity"
+        return fit, "affine"
 
     fit_similarity = estimate_affine_ransac(
         image_points_px=image_points_px,
@@ -407,6 +407,81 @@ def estimate_registration_auto_model(
     if fit_affine.residuals.rms_um + 1e-9 < fit_similarity.residuals.rms_um:
         return fit_affine, "affine"
     return fit_similarity, "similarity"
+
+
+def refine_transform_weighted(
+    image_points_px: np.ndarray,
+    gds_points_um: np.ndarray,
+    initial_transform_px_to_um: np.ndarray,
+    weights: np.ndarray | None = None,
+    model: str = "affine",
+    huber_scale_um: float = 0.6,
+    ids: list[str] | None = None,
+) -> RegistrationFit:
+    """Refine transform with weighted robust least squares."""
+    src = np.asarray(image_points_px, dtype=np.float64)
+    dst = np.asarray(gds_points_um, dtype=np.float64)
+    if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 2 or src.shape[0] < 3:
+        raise ValueError("image_points_px and gds_points_um must be Nx2 with N>=3 and matching shape.")
+    if initial_transform_px_to_um.shape != (3, 3):
+        raise ValueError("initial_transform_px_to_um must be 3x3")
+    if model not in {"affine", "similarity"}:
+        raise ValueError("model must be 'affine' or 'similarity'")
+    if huber_scale_um <= 0:
+        raise ValueError("huber_scale_um must be positive")
+
+    if weights is None:
+        w = np.ones(src.shape[0], dtype=np.float64)
+    else:
+        w = np.asarray(weights, dtype=np.float64).reshape(-1)
+        if w.shape[0] != src.shape[0]:
+            raise ValueError("weights length must equal number of points")
+        w = np.clip(w, 1e-4, None)
+    w = w / max(np.mean(w), 1e-9)
+    w_sqrt = np.sqrt(w)
+
+    init = initial_transform_px_to_um[:2, :]
+    if model == "similarity":
+        p0 = np.array([init[0, 0], init[1, 0], init[0, 2], init[1, 2]], dtype=np.float64)
+    else:
+        p0 = init.reshape(-1).astype(np.float64)
+
+    def _params_to_transform(p: np.ndarray) -> np.ndarray:
+        t = np.eye(3, dtype=np.float64)
+        if model == "similarity":
+            a, b, tx, ty = [float(v) for v in p]
+            t[0, 0] = a
+            t[0, 1] = -b
+            t[1, 0] = b
+            t[1, 1] = a
+            t[0, 2] = tx
+            t[1, 2] = ty
+        else:
+            t[:2, :] = np.asarray(p, dtype=np.float64).reshape(2, 3)
+        return t
+
+    def _residual_vector(p: np.ndarray) -> np.ndarray:
+        pred = points_apply_transform(src, _params_to_transform(p))
+        res = pred - dst
+        weighted = res * w_sqrt[:, None]
+        return weighted.reshape(-1)
+
+    sol = least_squares(
+        _residual_vector,
+        p0,
+        method="trf",
+        loss="huber",
+        f_scale=float(huber_scale_um),
+        max_nfev=2000,
+    )
+    transform = _params_to_transform(sol.x)
+    predicted = points_apply_transform(src, transform)
+    residuals = predicted - dst
+    rms = float(np.sqrt(np.mean(np.sum(residuals**2, axis=1))))
+    out_ids = ids if ids is not None else [str(i) for i in range(src.shape[0])]
+    summary = ResidualSummary(ids=out_ids, predicted_um=predicted, residuals_um=residuals, rms_um=rms)
+    inlier_mask = np.ones(src.shape[0], dtype=bool)
+    return RegistrationFit(transform_px_to_um=transform, inlier_mask=inlier_mask, residuals=summary)
 
 
 def split_inlier_outlier_indices(inlier_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

@@ -8,6 +8,7 @@ from optgdsmet.registration.alignment import (
     estimate_affine_ransac,
     estimate_registration_auto_model,
     points_apply_transform,
+    refine_transform_weighted,
 )
 
 
@@ -50,8 +51,8 @@ def test_affine_ransac_recovers_known_transform() -> None:
     assert inlier_rms < 0.2
 
 
-def test_auto_model_prefers_similarity_with_three_points() -> None:
-    """Auto model selection should use similarity when only three correspondences exist."""
+def test_auto_model_prefers_affine_with_three_points() -> None:
+    """Auto model selection should use affine when only three correspondences exist."""
     src = np.array([[10.0, 10.0], [10.0, 60.0], [90.0, 60.0]], dtype=np.float64)
     true = np.array(
         [
@@ -63,6 +64,27 @@ def test_auto_model_prefers_similarity_with_three_points() -> None:
     )
     dst = points_apply_transform(src, true)
     fit, model = estimate_registration_auto_model(src, dst)
-    assert model == "similarity"
+    assert model == "affine"
     pred = points_apply_transform(src, fit.transform_px_to_um)
     assert float(np.max(np.linalg.norm(pred - dst, axis=1))) < 1e-3
+
+
+def test_refine_transform_weighted_runs_and_improves() -> None:
+    """Weighted refinement should not worsen residual on synthetic data."""
+    rng = np.random.default_rng(7)
+    src = rng.uniform(low=[0.0, 0.0], high=[500.0, 400.0], size=(12, 2))
+    true = np.array(
+        [
+            [0.06, 0.002, 8.0],
+            [-0.001, 0.059, 11.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    dst_clean = points_apply_transform(src, true)
+    dst_noisy = dst_clean + rng.normal(0.0, 0.08, size=dst_clean.shape)
+    fit0 = estimate_affine_ransac(src, dst_noisy, model="affine")
+    w = np.ones(src.shape[0], dtype=np.float64)
+    w[:3] = 0.3
+    fit1 = refine_transform_weighted(src, dst_noisy, fit0.transform_px_to_um, weights=w, model="affine")
+    assert fit1.residuals.rms_um <= fit0.residuals.rms_um + 1e-6

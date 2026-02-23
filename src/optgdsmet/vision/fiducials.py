@@ -21,6 +21,23 @@ class FiducialDetection:
 
 
 @dataclass(frozen=True)
+class FiducialGeometry:
+    """Derived fiducial geometry useful for confidence-weighted registration."""
+
+    id: str
+    cross_x_px: float
+    cross_y_px: float
+    box_x_px: float
+    box_y_px: float
+    offset_x_px: float
+    offset_y_px: float
+    box_w_px: int
+    box_h_px: int
+    score: float
+    local_contrast: float
+
+
+@dataclass(frozen=True)
 class _Candidate:
     x_px: float
     y_px: float
@@ -345,6 +362,44 @@ def refine_fiducial_centers(
         refined[i, 1] = float(y0 + ry)
 
     return refined
+
+
+def extract_fiducial_geometry(
+    image: np.ndarray,
+    detections: list[FiducialDetection],
+    ids: list[str] | None = None,
+) -> list[FiducialGeometry]:
+    """Extract cross/box geometry and local quality metrics for each fiducial."""
+    gray = _to_uint8_gray(image)
+    out: list[FiducialGeometry] = []
+    for i, det in enumerate(detections):
+        fid_id = ids[i] if ids is not None and i < len(ids) else str(i)
+        x0, y0, w, h = det.bbox_px
+        x1 = min(gray.shape[1], max(0, x0 + w))
+        y1 = min(gray.shape[0], max(0, y0 + h))
+        x0c = max(0, x0)
+        y0c = max(0, y0)
+        roi = gray[y0c:y1, x0c:x1]
+        contrast = 0.0 if roi.size == 0 else float(np.std(roi)) / 255.0
+
+        box_x = float(x0 + 0.5 * (w - 1.0))
+        box_y = float(y0 + 0.5 * (h - 1.0))
+        out.append(
+            FiducialGeometry(
+                id=str(fid_id),
+                cross_x_px=float(det.x_px),
+                cross_y_px=float(det.y_px),
+                box_x_px=box_x,
+                box_y_px=box_y,
+                offset_x_px=float(det.x_px - box_x),
+                offset_y_px=float(det.y_px - box_y),
+                box_w_px=int(w),
+                box_h_px=int(h),
+                score=float(det.score),
+                local_contrast=float(contrast),
+            )
+        )
+    return out
 
 
 def annotate_fiducials(image: np.ndarray, detections: list[FiducialDetection]) -> np.ndarray:

@@ -120,6 +120,10 @@ uv run python -m optgdsmet measure-cd \
 - Registration model control:
   - `--registration-model affine|similarity|auto`
   - `auto` selects a model deterministically from correspondence quality.
+- Weighted robust refinement:
+  - `--weighted-refine`
+  - Uses fiducial quality/confidence to refine transform after initial fit.
+  - `run` also writes `fiducial_geometry.csv` (cross/box offsets, local contrast).
 - Edge-vs-GDS overlay filtering:
   - `--edge-strength-quantile 0.70`
   - `--edge-min-component-area-px 40`

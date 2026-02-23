@@ -6,7 +6,11 @@ import cv2
 import numpy as np
 
 from optgdsmet.config import FiducialSpec
-from optgdsmet.vision.fiducials import detect_fiducials, refine_fiducial_centers
+from optgdsmet.vision.fiducials import (
+    detect_fiducials,
+    extract_fiducial_geometry,
+    refine_fiducial_centers,
+)
 from optgdsmet.vision.synthetic import generate_synthetic_fiducial_image
 
 
@@ -98,3 +102,25 @@ def test_refine_fiducial_centers_improves_initial_guesses() -> None:
     err_before = np.mean(np.linalg.norm(guesses - truth, axis=1))
     err_after = np.mean(np.linalg.norm(refined - truth, axis=1))
     assert err_after < err_before
+
+
+def test_extract_fiducial_geometry_has_offsets_and_contrast() -> None:
+    """Geometry extraction should compute box-relative offsets and local contrast."""
+    truth = [(100.0, 90.0)]
+    image = generate_synthetic_fiducial_image(
+        image_shape=(180, 220),
+        centers_px=truth,
+        box_size_px=40,
+        cross_thickness_px=3,
+        noise_sigma=1.0,
+    )
+    detections = detect_fiducials(
+        image,
+        config=FiducialSpec(expected_size_px=40.0, search_radius_px=25.0, min_contrast=0.05),
+    )
+    assert detections
+    geom = extract_fiducial_geometry(image, detections[:1], ids=["TL"])
+    assert len(geom) == 1
+    assert geom[0].id == "TL"
+    assert geom[0].box_w_px > 0 and geom[0].box_h_px > 0
+    assert 0.0 <= geom[0].local_contrast <= 1.0
