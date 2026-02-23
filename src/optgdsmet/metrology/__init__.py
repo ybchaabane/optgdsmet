@@ -1,0 +1,1 @@
+"""Fabrication metric extraction."""

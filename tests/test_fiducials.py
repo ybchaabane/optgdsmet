@@ -1,0 +1,82 @@
+"""Tests for fiducial detection on synthetic images."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+from optgdsmet.config import FiducialSpec
+from optgdsmet.vision.fiducials import detect_fiducials
+from optgdsmet.vision.synthetic import generate_synthetic_fiducial_image
+
+
+def test_detect_fiducials_synthetic_subpixel_error() -> None:
+    """Detected fiducial centers should be within 1 pixel on synthetic data."""
+    truth = [(60.3, 55.7), (155.6, 82.4), (110.2, 160.8)]
+    image = generate_synthetic_fiducial_image(
+        image_shape=(220, 240),
+        centers_px=truth,
+        box_size_px=36,
+        cross_thickness_px=3,
+        noise_sigma=1.5,
+    )
+
+    detections = detect_fiducials(
+        image,
+        config=FiducialSpec(expected_size_px=36.0, search_radius_px=25.0, min_contrast=0.05),
+    )
+
+    assert len(detections) >= len(truth)
+
+    detected_points = np.array([(d.x_px, d.y_px) for d in detections[: len(truth)]], dtype=np.float64)
+    truth_points = np.array(truth, dtype=np.float64)
+
+    errors: list[float] = []
+    for tx, ty in truth_points:
+        dists = np.hypot(detected_points[:, 0] - tx, detected_points[:, 1] - ty)
+        errors.append(float(np.min(dists)))
+
+    assert max(errors) < 1.0
+
+
+def test_detect_fiducials_corner_mode_restricts_to_three_corner_marks() -> None:
+    """Corner-prior mode should return only TL/BL/BR large fiducials."""
+    truth = [(120.0, 120.0), (120.0, 520.0), (760.0, 520.0)]
+    image = generate_synthetic_fiducial_image(
+        image_shape=(640, 900),
+        centers_px=truth,
+        box_size_px=90,
+        cross_thickness_px=5,
+        noise_sigma=2.0,
+    )
+
+    rng = np.random.default_rng(3)
+    for _ in range(40):
+        cx = int(rng.integers(30, 870))
+        cy = int(rng.integers(20, 580))
+        cv2.rectangle(image, (cx - 8, cy - 8), (cx + 8, cy + 8), color=20, thickness=1)
+        cv2.line(image, (cx - 5, cy), (cx + 5, cy), color=20, thickness=1)
+        cv2.line(image, (cx, cy - 5), (cx, cy + 5), color=20, thickness=1)
+
+    detections = detect_fiducials(
+        image,
+        config=FiducialSpec(
+            expected_size_px=90.0,
+            search_radius_px=40.0,
+            min_contrast=0.05,
+            min_score=0.35,
+            max_detections=3,
+            expected_count=3,
+            corner_mode="tl_bl_br",
+            exclude_bottom_frac=0.0,
+        ),
+    )
+
+    assert len(detections) == 3
+    detected_points = np.array([(d.x_px, d.y_px) for d in detections], dtype=np.float64)
+    truth_points = np.array(truth, dtype=np.float64)
+    worst = 0.0
+    for tx, ty in truth_points:
+        dists = np.hypot(detected_points[:, 0] - tx, detected_points[:, 1] - ty)
+        worst = max(worst, float(np.min(dists)))
+    assert worst < 3.0

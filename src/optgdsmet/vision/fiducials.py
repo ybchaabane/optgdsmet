@@ -1,0 +1,338 @@
+"""Cross-in-box fiducial detection utilities."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from optgdsmet.config import FiducialSpec
+
+
+@dataclass(frozen=True)
+class FiducialDetection:
+    """Detected fiducial center, confidence, and bounding box."""
+
+    x_px: float
+    y_px: float
+    score: float
+    bbox_px: tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    x_px: float
+    y_px: float
+    score: float
+    bbox_px: tuple[int, int, int, int]
+
+
+def _to_grayscale(image: np.ndarray) -> np.ndarray:
+    if image.ndim == 2:
+        return image
+    if image.ndim == 3 and image.shape[2] == 3:
+        return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if image.ndim == 3 and image.shape[2] == 4:
+        return cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+    raise ValueError("image must be a 2D grayscale or 3/4-channel array")
+
+
+def _quadratic_subpixel_peak(profile: np.ndarray, index: int) -> float:
+    if index <= 0 or index >= profile.size - 1:
+        return float(index)
+    y0, y1, y2 = float(profile[index - 1]), float(profile[index]), float(profile[index + 1])
+    denom = y0 - 2.0 * y1 + y2
+    if abs(denom) < 1e-9:
+        return float(index)
+    delta = 0.5 * (y0 - y2) / denom
+    return float(index) + float(np.clip(delta, -1.0, 1.0))
+
+
+def _estimate_cross_center_subpixel(roi_gray: np.ndarray) -> tuple[float, float, float]:
+    roi_f = roi_gray.astype(np.float32)
+    inv_full = 255.0 - roi_f
+    h, w = inv_full.shape
+
+    # Use only the central window to avoid bias from asymmetric box corners/serifs.
+    win = int(round(0.52 * min(h, w)))
+    win = max(9, min(win, min(h, w)))
+    x0 = (w - win) // 2
+    y0 = (h - win) // 2
+    inv = inv_full[y0 : y0 + win, x0 : x0 + win]
+
+    col_profile = inv.sum(axis=0)
+    row_profile = inv.sum(axis=1)
+
+    x_idx = int(np.argmax(col_profile))
+    y_idx = int(np.argmax(row_profile))
+    x_sub = _quadratic_subpixel_peak(col_profile, x_idx)
+    y_sub = _quadratic_subpixel_peak(row_profile, y_idx)
+
+    col_peak = float(col_profile[x_idx])
+    row_peak = float(row_profile[y_idx])
+    col_mean = float(col_profile.mean()) + 1e-6
+    row_mean = float(row_profile.mean()) + 1e-6
+    response = 0.5 * ((col_peak / col_mean) + (row_peak / row_mean))
+    score = float(np.clip((response - 1.0) / 2.5, 0.0, 1.0))
+    return x_sub + x0, y_sub + y0, score
+
+
+def _build_cross_box_template(size_px: int) -> np.ndarray:
+    size = max(15, size_px)
+    template = np.full((size, size), 220, dtype=np.uint8)
+    stroke = max(2, int(round(0.06 * size)))
+    arm = int(round(0.33 * size))
+    c = size // 2
+    cv2.rectangle(template, (1, 1), (size - 2, size - 2), color=20, thickness=stroke)
+    cv2.line(template, (c - arm, c), (c + arm, c), color=20, thickness=stroke)
+    cv2.line(template, (c, c - arm), (c, c + arm), color=20, thickness=stroke)
+    return template
+
+
+def _local_maxima_points(score_map: np.ndarray, threshold: float, min_distance: int) -> list[tuple[int, int]]:
+    kernel = np.ones((2 * min_distance + 1, 2 * min_distance + 1), dtype=np.uint8)
+    dilated = cv2.dilate(score_map, kernel)
+    maxima_mask = (score_map >= dilated) & (score_map >= threshold)
+    ys, xs = np.where(maxima_mask)
+    values = score_map[ys, xs]
+    order = np.argsort(values)[::-1]
+
+    selected: list[tuple[int, int]] = []
+    for idx in order:
+        x = int(xs[idx])
+        y = int(ys[idx])
+        if all((x - sx) ** 2 + (y - sy) ** 2 >= (min_distance**2) for sx, sy in selected):
+            selected.append((x, y))
+    return selected
+
+
+def _quadratic_2d_subpixel(score_map: np.ndarray, x: int, y: int) -> tuple[float, float]:
+    x_sub = _quadratic_subpixel_peak(score_map[y, :], x)
+    y_sub = _quadratic_subpixel_peak(score_map[:, x], y)
+    return x_sub, y_sub
+
+
+def _extract_template_candidates(
+    image_gray: np.ndarray,
+    expected_size_px: float,
+    min_score: float,
+    min_contrast: float,
+) -> list[_Candidate]:
+    pre = image_gray
+    local_contrast = float(np.std(pre)) / 255.0
+    if local_contrast < min_contrast:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        pre = clahe.apply(pre)
+    pre = cv2.GaussianBlur(pre, (5, 5), 0)
+
+    scale_factors = (0.7, 0.9, 1.1, 1.4, 1.8, 2.2)
+    raw: list[_Candidate] = []
+    match_images = (pre, 255 - pre)
+    for scale in scale_factors:
+        template_size = max(15, int(round(expected_size_px * scale)))
+        template = _build_cross_box_template(template_size)
+        for match_img in match_images:
+            score_map = cv2.matchTemplate(match_img, template, cv2.TM_CCOEFF_NORMED)
+            if score_map.size == 0:
+                continue
+
+            dynamic_threshold = max(min_score, min(0.90, float(np.max(score_map)) * 0.74))
+            peak_points = _local_maxima_points(
+                score_map,
+                threshold=dynamic_threshold,
+                min_distance=max(6, template_size // 2),
+            )
+
+            for px, py in peak_points:
+                px_sub, py_sub = _quadratic_2d_subpixel(score_map, px, py)
+                x = int(round(px_sub))
+                y = int(round(py_sub))
+                x0 = max(0, x)
+                y0 = max(0, y)
+                x1 = min(pre.shape[1], x0 + template_size)
+                y1 = min(pre.shape[0], y0 + template_size)
+                if (x1 - x0) < 6 or (y1 - y0) < 6:
+                    continue
+
+                roi = pre[y0:y1, x0:x1]
+                cx_local, cy_local, cross_score = _estimate_cross_center_subpixel(roi)
+                cx_cross = x0 + cx_local
+                cy_cross = y0 + cy_local
+                cx_box = x0 + 0.5 * ((x1 - x0) - 1.0)
+                cy_box = y0 + 0.5 * ((y1 - y0) - 1.0)
+                # Blend with bbox center to reduce directional bias from asymmetric cross arms.
+                cx = 0.55 * cx_cross + 0.45 * cx_box
+                cy = 0.55 * cy_cross + 0.45 * cy_box
+                corr_score = float(score_map[py, px])
+                score = float(np.clip(0.65 * corr_score + 0.35 * cross_score, 0.0, 1.0))
+                if score < min_score:
+                    continue
+
+                raw.append(
+                    _Candidate(
+                        x_px=float(cx),
+                        y_px=float(cy),
+                        score=score,
+                        bbox_px=(int(x0), int(y0), int(x1 - x0), int(y1 - y0)),
+                    )
+                )
+    return raw
+
+
+def _dedupe_candidates(candidates: list[_Candidate], expected_size_px: float) -> list[_Candidate]:
+    ordered = sorted(candidates, key=lambda d: d.score, reverse=True)
+    unique: list[_Candidate] = []
+    min_dist = max(8.0, 0.60 * expected_size_px)
+    for det in ordered:
+        if all(np.hypot(det.x_px - u.x_px, det.y_px - u.y_px) >= min_dist for u in unique):
+            unique.append(det)
+    return unique
+
+
+def _select_three_corners(
+    detections: list[_Candidate],
+    image_shape: tuple[int, int],
+    exclude_bottom_frac: float,
+) -> list[_Candidate]:
+    if len(detections) < 3:
+        return detections
+
+    h, w = image_shape
+    y_limit = int(round(h * (1.0 - exclude_bottom_frac)))
+    corner_targets = {
+        "TL": np.array([0.12 * w, 0.12 * h], dtype=np.float64),
+        "BL": np.array([0.12 * w, 0.76 * h], dtype=np.float64),
+        "BR": np.array([0.88 * w, 0.76 * h], dtype=np.float64),
+    }
+    quadrant_checks = {
+        "TL": lambda x, y: x <= 0.5 * w and y <= 0.5 * h,
+        "BL": lambda x, y: x <= 0.5 * w and y >= 0.5 * h,
+        "BR": lambda x, y: x >= 0.5 * w and y >= 0.5 * h,
+    }
+
+    used: set[int] = set()
+    picked: list[_Candidate] = []
+    for label in ("TL", "BL", "BR"):
+        target = corner_targets[label]
+        best_idx = -1
+        best_cost = float("inf")
+
+        # Pass 1: enforce quadrant.
+        for idx, det in enumerate(detections):
+            if idx in used or det.y_px >= y_limit:
+                continue
+            if not quadrant_checks[label](det.x_px, det.y_px):
+                continue
+            dist = float(np.hypot(det.x_px - target[0], det.y_px - target[1]))
+            cost = dist - 0.30 * max(0.0, det.score) * max(w, h)
+            if cost < best_cost:
+                best_cost = cost
+                best_idx = idx
+
+        # Pass 2: relax quadrant if needed.
+        if best_idx < 0:
+            for idx, det in enumerate(detections):
+                if idx in used or det.y_px >= y_limit:
+                    continue
+                dist = float(np.hypot(det.x_px - target[0], det.y_px - target[1]))
+                cost = dist - 0.20 * max(0.0, det.score) * max(w, h)
+                if cost < best_cost:
+                    best_cost = cost
+                    best_idx = idx
+
+        if best_idx >= 0:
+            used.add(best_idx)
+            picked.append(detections[best_idx])
+
+    if len(picked) == 3:
+        # Canonicalize as TL, BL, BR in image coordinates (y down).
+        arr = np.array([[d.x_px, d.y_px] for d in picked], dtype=np.float64)
+        br_idx = int(np.argmax(arr[:, 0]))
+        left_idx = [i for i in range(3) if i != br_idx]
+        tl_idx = left_idx[int(np.argmin(arr[left_idx, 1]))]
+        bl_idx = left_idx[int(np.argmax(arr[left_idx, 1]))]
+        return [picked[tl_idx], picked[bl_idx], picked[br_idx]]
+    return sorted(detections, key=lambda d: d.score, reverse=True)[: min(3, len(detections))]
+
+
+def detect_fiducials(image: np.ndarray, config: FiducialSpec) -> list[FiducialDetection]:
+    """Detect cross-in-box fiducials and return subpixel centers with confidence."""
+    if config.expected_size_px <= 0:
+        raise ValueError("config.expected_size_px must be positive")
+    if not (0.0 <= config.exclude_bottom_frac < 1.0):
+        raise ValueError("config.exclude_bottom_frac must be in [0, 1).")
+
+    gray = _to_grayscale(image)
+    if gray.dtype != np.uint8:
+        gray = np.clip(gray, 0, 255).astype(np.uint8)
+    target_count = 3 if (config.corner_mode == "tl_bl_br" and config.expected_count <= 0) else config.expected_count
+    relaxed_scores: list[float] = [config.min_score]
+    if target_count and target_count > 0:
+        relaxed_scores.extend(
+            [
+                max(0.15, 0.85 * config.min_score),
+                max(0.12, 0.70 * config.min_score),
+            ]
+        )
+
+    deduped: list[_Candidate] = []
+    for min_score in relaxed_scores:
+        raw = _extract_template_candidates(
+            image_gray=gray,
+            expected_size_px=config.expected_size_px,
+            min_score=min_score,
+            min_contrast=config.min_contrast,
+        )
+        deduped = _dedupe_candidates(raw, expected_size_px=config.expected_size_px)
+        if target_count <= 0 or len(deduped) >= target_count:
+            break
+
+    if config.corner_mode == "tl_bl_br":
+        picked = _select_three_corners(
+            deduped,
+            image_shape=(gray.shape[0], gray.shape[1]),
+            exclude_bottom_frac=config.exclude_bottom_frac,
+        )
+    else:
+        picked = deduped
+
+    if config.expected_count > 0:
+        picked = picked[: config.expected_count]
+    if config.max_detections > 0:
+        picked = picked[: config.max_detections]
+
+    return [
+        FiducialDetection(x_px=p.x_px, y_px=p.y_px, score=p.score, bbox_px=p.bbox_px)
+        for p in picked
+    ]
+
+
+def annotate_fiducials(image: np.ndarray, detections: list[FiducialDetection]) -> np.ndarray:
+    """Return an annotated BGR image with fiducial detections."""
+    if image.ndim == 2:
+        annotated = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    elif image.ndim == 3 and image.shape[2] == 3:
+        annotated = image.copy()
+    elif image.ndim == 3 and image.shape[2] == 4:
+        annotated = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    else:
+        raise ValueError("Unsupported image shape for annotation")
+
+    for idx, detection in enumerate(detections):
+        x, y, w, h = detection.bbox_px
+        cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 220, 255), 2)
+        center = (int(round(detection.x_px)), int(round(detection.y_px)))
+        cv2.drawMarker(annotated, center, (0, 0, 255), markerType=cv2.MARKER_CROSS, markerSize=12, thickness=2)
+        cv2.putText(
+            annotated,
+            f"{idx}: {detection.score:.2f}",
+            (x, max(0, y - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (0, 255, 0),
+            1,
+            cv2.LINE_AA,
+        )
+
+    return annotated

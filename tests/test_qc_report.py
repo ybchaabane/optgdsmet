@@ -1,0 +1,63 @@
+"""Tests for QC report generation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import cv2
+import gdstk
+import numpy as np
+
+from optgdsmet.reports.qc import generate_qc_report
+
+
+def test_generate_qc_report_writes_html_and_assets(tmp_path: Path) -> None:
+    """QC report should render expected 4 panels and artifact files."""
+    image = np.full((120, 160), 180, dtype=np.uint8)
+    image_path = tmp_path / "img.tif"
+    assert cv2.imwrite(str(image_path), image)
+
+    gds_path = tmp_path / "design.gds"
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    cell = lib.new_cell("TOP")
+    cell.add(gdstk.rectangle((2.0, 2.0), (8.0, 6.0), layer=1, datatype=0))
+    lib.write_gds(gds_path)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True)
+    transform_path = out_dir / "transform.json"
+    transform_payload = {
+        "transform_px_to_um": [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 1.0]],
+        "pixel_size_um": 0.1,
+        "bbox_um": {"xmin": 0.0, "ymin": 0.0, "xmax": 16.0, "ymax": 12.0},
+    }
+    transform_path.write_text(json.dumps(transform_payload), encoding="utf-8")
+
+    residuals_path = out_dir / "residuals.csv"
+    residuals_path.write_text(
+        "id,residual_norm_um,inlier\n0,0.10,1\n1,0.20,1\n",
+        encoding="utf-8",
+    )
+
+    out_html = out_dir / "qc_report.html"
+    generated = generate_qc_report(
+        image_path=image_path,
+        gds_path=gds_path,
+        transform_path=transform_path,
+        out_html=out_html,
+        open_browser=False,
+    )
+
+    assert generated.exists()
+    html = generated.read_text(encoding="utf-8")
+    assert "Original Image" in html
+    assert "Detections Overlay" in html
+    assert "Warped Image (GDS Frame)" in html
+    assert "GDS Overlay on Warped Image" in html
+
+    assets_dir = out_dir / "qc_report_assets"
+    assert (assets_dir / "original.png").exists()
+    assert (assets_dir / "detections_overlay.png").exists()
+    assert (assets_dir / "warped_to_gds.png").exists()
+    assert (assets_dir / "gds_overlay.png").exists()

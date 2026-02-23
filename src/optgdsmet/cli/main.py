@@ -1,0 +1,1312 @@
+"""CLI entrypoint definitions."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+from pathlib import Path
+
+import cv2
+import matplotlib.pyplot as plt
+import numpy as np
+
+from optgdsmet.config import FiducialSpec, load_config
+from optgdsmet.gds.fiducials import infer_corner_fiducials_from_gds_mask
+from optgdsmet.gds.layout import read_gds_polygons
+from optgdsmet.gds.rasterize import (
+    compute_bbox_from_center_size,
+    compute_bbox_from_fiducials,
+    compute_bbox_from_polygons,
+    rasterize_polygons_cached,
+)
+from optgdsmet.io.files import ensure_parent
+from optgdsmet.metrology.edge_cd import run_measure_cd_cli
+from optgdsmet.metrology.gds_compare import compare_gds_files
+from optgdsmet.metrology.printed import extract_printed_gds_from_warped
+from optgdsmet.registration.alignment import (
+    compute_bbox_from_gds_points,
+    estimate_affine_ransac,
+    estimate_pixel_size_um,
+    load_fiducials_csv,
+    match_fiducials,
+    points_apply_transform,
+    refine_affine_with_ecc,
+    split_inlier_outlier_indices,
+    warp_image_to_gds,
+)
+from optgdsmet.reports.qc import generate_qc_report
+from optgdsmet.vision.fiducials import annotate_fiducials, detect_fiducials
+from optgdsmet.vision.microscope import load_microscope_image
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build top-level parser for CLI commands."""
+    parser = argparse.ArgumentParser(
+        prog="optgdsmet",
+        description="Align microscope images to GDS and compute fabrication metrics.",
+    )
+    parser.add_argument(
+        "--log-level",
+        type=str,
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity level.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser("run", help="Run end-to-end analysis pipeline.")
+    run_parser.add_argument("--image", type=Path, required=True, help="Path to microscope image.")
+    run_parser.add_argument("--gds", type=Path, required=True, help="Path to GDS layout file.")
+    run_parser.add_argument(
+        "--fiducials-gds",
+        type=Path,
+        required=False,
+        default=None,
+        help="Nominal fiducials in GDS microns. If omitted, inferred automatically from GDS.",
+    )
+    run_parser.add_argument("--config", type=Path, required=True, help="Pipeline config YAML.")
+    run_parser.add_argument("--out", type=Path, required=True, help="Output directory for run artifacts.")
+    run_parser.add_argument(
+        "--pre-crop-bottom-frac",
+        type=float,
+        default=0.0,
+        help="Optional fraction [0,1) of bottom rows to zero before detect/register/warp.",
+    )
+    run_parser.add_argument(
+        "--skip-printed-gds",
+        action="store_true",
+        help="Skip printed-mask extraction and GDS-vs-GDS compare steps.",
+    )
+    run_parser.add_argument(
+        "--enable-cd",
+        action="store_true",
+        help="Enable design-guided CD/gap metrology step.",
+    )
+    run_parser.add_argument(
+        "--cd-layer",
+        type=str,
+        default="1/0",
+        help="Layer/datatype selector for CD metrology as L or L/D.",
+    )
+
+    rasterize_parser = subparsers.add_parser(
+        "gds-rasterize",
+        help="Read GDS polygons and rasterize to a binary mask image.",
+    )
+    rasterize_parser.add_argument("--gds", type=Path, required=True, help="Path to source GDS file.")
+    rasterize_parser.add_argument("--out", type=Path, required=True, help="Output PNG mask path.")
+    rasterize_parser.add_argument(
+        "--pixel-size-um", type=float, required=True, help="Raster pixel size in microns."
+    )
+    rasterize_parser.add_argument("--cell-name", type=str, default=None, help="Optional cell name.")
+    rasterize_parser.add_argument(
+        "--layers",
+        type=str,
+        default=None,
+        help="Optional comma-separated layer list, e.g. '1,2,10'.",
+    )
+    rasterize_parser.add_argument(
+        "--fiducials-csv",
+        type=Path,
+        default=None,
+        help="Optional fiducials CSV with layout_x_um,layout_y_um columns.",
+    )
+    rasterize_parser.add_argument("--bbox-center-um-x", type=float, default=None)
+    rasterize_parser.add_argument("--bbox-center-um-y", type=float, default=None)
+    rasterize_parser.add_argument("--bbox-size-um-x", type=float, default=None)
+    rasterize_parser.add_argument("--bbox-size-um-y", type=float, default=None)
+    rasterize_parser.add_argument(
+        "--bbox-margin-um", type=float, default=0.0, help="Optional bbox margin in microns."
+    )
+    rasterize_parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=Path(".cache/raster"),
+        help="Cache directory for rasterized design masks.",
+    )
+
+    detect_parser = subparsers.add_parser(
+        "detect-fiducials",
+        help="Detect cross-in-box fiducials in a microscope image.",
+    )
+    detect_parser.add_argument("--image", type=Path, required=True, help="Input microscope image.")
+    detect_parser.add_argument("--out", type=Path, required=True, help="Annotated output image path.")
+    detect_parser.add_argument("--csv", type=Path, required=True, help="Output detection CSV path.")
+    detect_parser.add_argument(
+        "--expected-size-px",
+        type=float,
+        default=40.0,
+        help="Approximate fiducial outer size in pixels.",
+    )
+    detect_parser.add_argument(
+        "--search-radius-px",
+        type=float,
+        default=30.0,
+        help="Reserved search radius configuration value.",
+    )
+    detect_parser.add_argument(
+        "--min-contrast",
+        type=float,
+        default=0.1,
+        help="Minimum contrast threshold that triggers CLAHE preprocessing.",
+    )
+    detect_parser.add_argument(
+        "--min-score",
+        type=float,
+        default=0.55,
+        help="Minimum combined fiducial confidence score.",
+    )
+    detect_parser.add_argument(
+        "--max-detections",
+        type=int,
+        default=64,
+        help="Maximum number of detections to keep.",
+    )
+    detect_parser.add_argument(
+        "--expected-count",
+        type=int,
+        default=0,
+        help="Expected fiducial count (0 keeps all filtered detections).",
+    )
+    detect_parser.add_argument(
+        "--corner-mode",
+        type=str,
+        default="none",
+        choices=["none", "tl_bl_br"],
+        help="Optional geometric prior for corner fiducials.",
+    )
+    detect_parser.add_argument(
+        "--exclude-bottom-frac",
+        type=float,
+        default=0.0,
+        help="Ignore detections in bottom fraction of image (e.g. SEM footer).",
+    )
+
+    register_parser = subparsers.add_parser(
+        "register",
+        help="Estimate pixel-to-GDS affine registration from fiducial correspondences.",
+    )
+    register_parser.add_argument("--image", type=Path, required=True, help="Input microscope image.")
+    register_parser.add_argument("--gds", type=Path, default=None, help="Design GDS (required for --ecc-refine).")
+    register_parser.add_argument(
+        "--fiducials-px",
+        type=Path,
+        required=True,
+        help="Detected fiducials in pixel coordinates.",
+    )
+    register_parser.add_argument(
+        "--fiducials-gds",
+        type=Path,
+        required=True,
+        help="Nominal fiducials in GDS microns.",
+    )
+    register_parser.add_argument("--out-dir", type=Path, required=True, help="Output artifact directory.")
+    register_parser.add_argument(
+        "--match-method",
+        type=str,
+        choices=["auto", "id", "ordered", "hungarian", "nearest"],
+        default="auto",
+        help="Correspondence matching strategy.",
+    )
+    register_parser.add_argument(
+        "--match-gate",
+        type=float,
+        default=0.75,
+        help="Normalized assignment gate for Hungarian/nearest matching.",
+    )
+    register_parser.add_argument(
+        "--ransac-threshold-um",
+        type=float,
+        default=0.6,
+        help="RANSAC reprojection threshold in microns.",
+    )
+    register_parser.add_argument(
+        "--output-pixel-size-um",
+        type=float,
+        default=None,
+        help="Optional output pixel size for warped image (auto-estimated if omitted).",
+    )
+    register_parser.add_argument(
+        "--bbox-margin-um",
+        type=float,
+        default=5.0,
+        help="Margin added around nominal GDS fiducials for warp bbox.",
+    )
+    register_parser.add_argument(
+        "--excluded-out",
+        type=Path,
+        default=None,
+        help="Optional output CSV for excluded (RANSAC outlier) fiducials.",
+    )
+    register_parser.add_argument(
+        "--ecc-refine",
+        action="store_true",
+        help="Run ECC refinement after fiducial affine registration.",
+    )
+    register_parser.add_argument(
+        "--ecc-iterations",
+        type=int,
+        default=100,
+        help="Max iterations for ECC refinement.",
+    )
+
+    qc_parser = subparsers.add_parser(
+        "qc-report",
+        help="Generate a four-panel QC HTML report with GDS overlay.",
+    )
+    qc_parser.add_argument("--image", type=Path, required=True, help="Input microscope image.")
+    qc_parser.add_argument("--gds", type=Path, required=True, help="Input GDS layout.")
+    qc_parser.add_argument(
+        "--transform",
+        type=Path,
+        required=True,
+        help="Transform JSON generated by register command.",
+    )
+    qc_parser.add_argument("--out", type=Path, required=True, help="Output QC HTML report path.")
+    qc_parser.add_argument("--cell-name", type=str, default=None, help="Optional GDS cell selection.")
+    qc_parser.add_argument(
+        "--layers",
+        type=str,
+        default=None,
+        help="Optional comma-separated GDS layer list.",
+    )
+    qc_parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not attempt to open the report in a browser.",
+    )
+
+    printed_parser = subparsers.add_parser(
+        "extract-printed-gds",
+        help="Prototype extraction of printed mask polygons and export to GDS.",
+    )
+    printed_parser.add_argument(
+        "--warped-image",
+        type=Path,
+        required=True,
+        help="Warped image in GDS coordinate frame.",
+    )
+    printed_parser.add_argument("--out", type=Path, required=True, help="Output GDS file path.")
+    printed_parser.add_argument("--debug", type=Path, default=None, help="Optional debug mask PNG path.")
+    printed_parser.add_argument(
+        "--transform-json",
+        type=Path,
+        default=None,
+        help="Optional transform JSON (default: sibling transform.json).",
+    )
+    printed_parser.add_argument(
+        "--design-prior-mask",
+        type=Path,
+        default=None,
+        help="Optional design raster mask used as segmentation prior.",
+    )
+    printed_parser.add_argument("--layer", type=int, default=101, help="Output GDS layer number.")
+    printed_parser.add_argument(
+        "--min-component-area-px",
+        type=int,
+        default=30,
+        help="Minimum connected component area in pixels.",
+    )
+    printed_parser.add_argument(
+        "--min-polygon-area-px",
+        type=float,
+        default=20.0,
+        help="Minimum contour area in pixels for polygon export.",
+    )
+    printed_parser.add_argument(
+        "--simplify-tolerance-px",
+        type=float,
+        default=0.01,
+        help="Contour simplification tolerance multiplier.",
+    )
+
+    compare_parser = subparsers.add_parser(
+        "gds-compare",
+        help="Compare two GDS files using XOR metrics and bias sweep.",
+    )
+    compare_parser.add_argument("--gds-a", type=Path, required=True, help="Reference/design GDS.")
+    compare_parser.add_argument("--gds-b", type=Path, required=True, help="Printed/extracted GDS.")
+    compare_parser.add_argument("--out", type=Path, required=True, help="Output directory.")
+    compare_parser.add_argument("--cell-name-a", type=str, default=None)
+    compare_parser.add_argument("--cell-name-b", type=str, default=None)
+    compare_parser.add_argument("--layers-a", type=str, default=None, help="Comma-separated layers for gds-a.")
+    compare_parser.add_argument("--layers-b", type=str, default=None, help="Comma-separated layers for gds-b.")
+    compare_parser.add_argument("--bias-min-um", type=float, default=-1.0)
+    compare_parser.add_argument("--bias-max-um", type=float, default=1.0)
+    compare_parser.add_argument("--bias-step-um", type=float, default=0.02)
+    compare_parser.add_argument("--xor-layer", type=int, default=201)
+    compare_parser.add_argument(
+        "--local-bias-tile-um",
+        type=float,
+        default=None,
+        help="Optional tile size (um) for local best-fit bias map.",
+    )
+
+    cd_parser = subparsers.add_parser(
+        "measure-cd",
+        help="Design-guided edge metrology for CD and gap extraction.",
+    )
+    cd_parser.add_argument("--warped-image", type=Path, required=True)
+    cd_parser.add_argument("--gds", type=Path, required=True)
+    cd_parser.add_argument(
+        "--layer",
+        type=str,
+        required=True,
+        help="Layer/datatype selector as L or L/D (e.g., 1/0).",
+    )
+    cd_parser.add_argument("--out", type=Path, required=True, help="Output metrics CSV path.")
+    cd_parser.add_argument("--debug", type=Path, required=True, help="Output debug overlay PNG path.")
+    cd_parser.add_argument("--transform-json", type=Path, default=None)
+    cd_parser.add_argument("--cell-name", type=str, default=None)
+
+    subparsers.add_parser("spec", help="Print path to SPEC.md.")
+    return parser
+
+
+def _parse_layers_arg(raw: str | None) -> list[int] | None:
+    if raw is None:
+        return None
+    cleaned = [piece.strip() for piece in raw.split(",") if piece.strip()]
+    if not cleaned:
+        return None
+    try:
+        return [int(piece) for piece in cleaned]
+    except ValueError as exc:
+        raise ValueError("--layers must be a comma-separated list of integers.") from exc
+
+
+def _read_layout_fiducials(fiducials_csv: Path) -> np.ndarray:
+    points: list[tuple[float, float]] = []
+    with fiducials_csv.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            try:
+                points.append((float(row["layout_x_um"]), float(row["layout_y_um"])))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Fiducials CSV must contain numeric layout_x_um and layout_y_um columns."
+                ) from exc
+    if not points:
+        raise ValueError("Fiducials CSV has no rows.")
+    return np.asarray(points, dtype=np.float64)
+
+
+def _resolve_raster_bbox(args: argparse.Namespace, polygons: list[np.ndarray]) -> tuple[float, float, float, float]:
+    if args.fiducials_csv is not None:
+        fiducials = _read_layout_fiducials(args.fiducials_csv)
+        return compute_bbox_from_fiducials(fiducials, margin_um=args.bbox_margin_um)
+
+    has_center = args.bbox_center_um_x is not None and args.bbox_center_um_y is not None
+    has_size = args.bbox_size_um_x is not None and args.bbox_size_um_y is not None
+    if has_center and has_size:
+        return compute_bbox_from_center_size(
+            center_um=(args.bbox_center_um_x, args.bbox_center_um_y),
+            size_um=(args.bbox_size_um_x, args.bbox_size_um_y),
+        )
+    if has_center != has_size:
+        raise ValueError(
+            "Provide both center and size bbox args, or neither: "
+            "--bbox-center-um-x/--bbox-center-um-y and --bbox-size-um-x/--bbox-size-um-y."
+        )
+    return compute_bbox_from_polygons(polygons, margin_um=args.bbox_margin_um)
+
+
+def _save_residual_quiver(
+    path: Path,
+    nominal_um: np.ndarray,
+    residual_um: np.ndarray,
+    inlier_mask: np.ndarray,
+    rms_um: float,
+) -> None:
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.quiver(
+        nominal_um[:, 0],
+        nominal_um[:, 1],
+        residual_um[:, 0],
+        residual_um[:, 1],
+        angles="xy",
+        scale_units="xy",
+        scale=1.0,
+        color="tab:red",
+        width=0.003,
+    )
+    ax.scatter(nominal_um[:, 0], nominal_um[:, 1], c=np.where(inlier_mask, "tab:blue", "tab:gray"), s=20)
+    ax.set_xlabel("GDS X (um)")
+    ax.set_ylabel("GDS Y (um)")
+    ax.set_title(f"Registration Residuals (RMS = {rms_um:.4f} um)")
+    ax.set_aspect("equal", adjustable="box")
+    ax.grid(True, alpha=0.25)
+    fig.tight_layout()
+    ensure_parent(path)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def _apply_pre_crop_bottom(image: np.ndarray, frac: float) -> np.ndarray:
+    """Zero out bottom fraction of image rows (e.g., SEM footer area)."""
+    if not (0.0 <= frac < 1.0):
+        raise ValueError("--pre-crop-bottom-frac must be in [0, 1).")
+    if frac <= 0.0:
+        return image
+    out = image.copy()
+    h = out.shape[0]
+    y0 = int(round((1.0 - frac) * h))
+    y0 = max(0, min(h, y0))
+    out[y0:, ...] = 0
+    return out
+
+
+def _fraction_points_in_bbox(points_xy: np.ndarray, bbox_um: tuple[float, float, float, float], pad_um: float = 0.0) -> float:
+    points = np.asarray(points_xy, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 2 or points.shape[0] == 0:
+        return 0.0
+    xmin, ymin, xmax, ymax = bbox_um
+    xmin -= pad_um
+    ymin -= pad_um
+    xmax += pad_um
+    ymax += pad_um
+    inside = (
+        (points[:, 0] >= xmin)
+        & (points[:, 0] <= xmax)
+        & (points[:, 1] >= ymin)
+        & (points[:, 1] <= ymax)
+    )
+    return float(np.mean(inside.astype(np.float64)))
+
+
+def _render_gds_debug_with_points(
+    gds_mask: np.ndarray,
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+    points_um: np.ndarray,
+    out_path: Path,
+) -> None:
+    """Render ingested GDS mask plus nominal fiducials for debug validation."""
+    overlay = cv2.cvtColor((gds_mask * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    xmin, _, _, ymax = bbox_um
+    for point in np.asarray(points_um, dtype=np.float64):
+        col = int(round((point[0] - xmin) / pixel_size_um))
+        row = int(round((ymax - point[1]) / pixel_size_um))
+        if 0 <= row < overlay.shape[0] and 0 <= col < overlay.shape[1]:
+            cv2.drawMarker(overlay, (col, row), (0, 0, 255), cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
+    ensure_parent(out_path)
+    if not cv2.imwrite(str(out_path), overlay):
+        raise ValueError(f"Failed to write GDS debug overlay image: {out_path}")
+
+
+def _render_warped_fiducials_debug(
+    warped_image: np.ndarray,
+    image_points_px: np.ndarray,
+    gds_points_um: np.ndarray,
+    transform_px_to_um: np.ndarray,
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+    out_path: Path,
+) -> None:
+    """Draw transformed image fiducials and nominal GDS fiducials in warped pixel frame."""
+    canvas = cv2.cvtColor(warped_image, cv2.COLOR_GRAY2BGR) if warped_image.ndim == 2 else warped_image.copy()
+
+    xmin, _, _, ymax = bbox_um
+    pred_um = points_apply_transform(np.asarray(image_points_px, dtype=np.float64), transform_px_to_um)
+    gds_um = np.asarray(gds_points_um, dtype=np.float64)
+
+    def to_pix(pts_um: np.ndarray) -> np.ndarray:
+        cols = (pts_um[:, 0] - xmin) / pixel_size_um
+        rows = (ymax - pts_um[:, 1]) / pixel_size_um
+        return np.column_stack([cols, rows])
+
+    pred_px = to_pix(pred_um)
+    gds_px = to_pix(gds_um)
+
+    for i in range(pred_px.shape[0]):
+        p = (int(round(pred_px[i, 0])), int(round(pred_px[i, 1])))
+        q = (int(round(gds_px[i, 0])), int(round(gds_px[i, 1])))
+        cv2.drawMarker(canvas, p, (0, 0, 255), cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA)  # transformed image fid
+        cv2.drawMarker(canvas, q, (0, 255, 0), cv2.MARKER_TILTED_CROSS, 14, 2, cv2.LINE_AA)  # nominal gds fid
+        cv2.line(canvas, p, q, (255, 255, 0), 1, cv2.LINE_AA)
+
+    ensure_parent(out_path)
+    if not cv2.imwrite(str(out_path), canvas):
+        raise ValueError(f"Failed to write warped fiducials debug image: {out_path}")
+
+
+def _render_image_fiducials_debug(
+    image: np.ndarray,
+    image_points_px: np.ndarray,
+    gds_points_um: np.ndarray,
+    transform_px_to_um: np.ndarray,
+    out_path: Path,
+) -> None:
+    """Draw detected image fiducials and inverse-projected GDS fiducials in image frame."""
+    canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
+    inv_t = np.linalg.inv(transform_px_to_um)
+    gds_as_image_px = points_apply_transform(np.asarray(gds_points_um, dtype=np.float64), inv_t)
+    img_pts = np.asarray(image_points_px, dtype=np.float64)
+
+    for i in range(img_pts.shape[0]):
+        p = (int(round(img_pts[i, 0])), int(round(img_pts[i, 1])))
+        q = (int(round(gds_as_image_px[i, 0])), int(round(gds_as_image_px[i, 1])))
+        cv2.drawMarker(canvas, p, (0, 0, 255), cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA)
+        cv2.drawMarker(canvas, q, (0, 255, 0), cv2.MARKER_TILTED_CROSS, 14, 2, cv2.LINE_AA)
+        cv2.line(canvas, p, q, (255, 255, 0), 1, cv2.LINE_AA)
+
+    ensure_parent(out_path)
+    if not cv2.imwrite(str(out_path), canvas):
+        raise ValueError(f"Failed to write image fiducials debug image: {out_path}")
+
+
+def _expanded_bbox_with_image_footprint(
+    image_shape_hw: tuple[int, int],
+    transform_px_to_um: np.ndarray,
+    bbox_um: tuple[float, float, float, float],
+    margin_um: float = 0.0,
+) -> tuple[float, float, float, float]:
+    """Return bbox covering both GDS bbox and transformed full image footprint."""
+    h, w = image_shape_hw
+    corners_px = np.array(
+        [
+            [0.0, 0.0],
+            [max(0.0, w - 1.0), 0.0],
+            [0.0, max(0.0, h - 1.0)],
+            [max(0.0, w - 1.0), max(0.0, h - 1.0)],
+        ],
+        dtype=np.float64,
+    )
+    corners_um = points_apply_transform(corners_px, transform_px_to_um)
+
+    xmin_i = float(np.min(corners_um[:, 0]))
+    ymin_i = float(np.min(corners_um[:, 1]))
+    xmax_i = float(np.max(corners_um[:, 0]))
+    ymax_i = float(np.max(corners_um[:, 1]))
+
+    xmin_g, ymin_g, xmax_g, ymax_g = bbox_um
+    xmin = min(xmin_i, xmin_g) - margin_um
+    ymin = min(ymin_i, ymin_g) - margin_um
+    xmax = max(xmax_i, xmax_g) + margin_um
+    ymax = max(ymax_i, ymax_g) + margin_um
+    return (xmin, ymin, xmax, ymax)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Execute CLI and return process status code."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    logger = logging.getLogger("optgdsmet.cli")
+
+    if args.command == "spec":
+        print("SPEC.md")
+        return 0
+
+    if args.command == "run":
+        logger.info("Starting end-to-end run")
+        cfg = load_config(args.config)
+        out_dir: Path = args.out
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg_pixel_size_um = cfg.pixel_size_nm_per_px / 1000.0
+
+        # Debug: export exactly what GDS ingestion sees.
+        logger.info("Debug: rasterize ingested GDS")
+        ingested_polys = read_gds_polygons(args.gds)
+        ingested_bbox = compute_bbox_from_polygons(ingested_polys, margin_um=0.0)
+        ingested_raster = rasterize_polygons_cached(
+            ingested_polys,
+            pixel_size_um=cfg_pixel_size_um,
+            bbox_um=ingested_bbox,
+            cache_dir=out_dir / ".cache_raster",
+            cache_tag=f"ingested:{args.gds}:{cfg_pixel_size_um}",
+        )
+        ingested_png = out_dir / "gds_ingested.png"
+        if not cv2.imwrite(str(ingested_png), ingested_raster.mask * 255):
+            raise ValueError(f"Failed to write ingested GDS debug image: {ingested_png}")
+        ingested_meta = {
+            "gds_path": str(args.gds),
+            "pixel_size_um": float(cfg_pixel_size_um),
+            "bbox_um": {
+                "xmin": float(ingested_bbox[0]),
+                "ymin": float(ingested_bbox[1]),
+                "xmax": float(ingested_bbox[2]),
+                "ymax": float(ingested_bbox[3]),
+            },
+            "polygon_count": int(len(ingested_polys)),
+            "mask_shape": [int(ingested_raster.mask.shape[0]), int(ingested_raster.mask.shape[1])],
+        }
+        (out_dir / "gds_ingested.json").write_text(json.dumps(ingested_meta, indent=2), encoding="utf-8")
+
+        # 1) Detect fiducials in image
+        logger.info("Step 1/6: detect fiducials")
+        image_raw = load_microscope_image(args.image)
+        image = _apply_pre_crop_bottom(image_raw, args.pre_crop_bottom_frac)
+        preproc_path = out_dir / "image_preprocessed.png"
+        if not cv2.imwrite(str(preproc_path), image):
+            raise ValueError(f"Failed to write preprocessed image debug file: {preproc_path}")
+        detect_cfg = FiducialSpec(
+            expected_size_px=cfg.fiducial_spec.expected_size_px,
+            search_radius_px=cfg.fiducial_spec.search_radius_px,
+            min_contrast=cfg.fiducial_spec.min_contrast,
+            min_score=cfg.fiducial_spec.min_score,
+            max_detections=cfg.fiducial_spec.max_detections,
+            expected_count=cfg.fiducial_spec.expected_count,
+            corner_mode=cfg.fiducial_spec.corner_mode,
+            exclude_bottom_frac=cfg.fiducial_spec.exclude_bottom_frac,
+        )
+        detections = detect_fiducials(image, config=detect_cfg)
+        fiducials_px_csv = out_dir / "fiducials_px.csv"
+        with fiducials_px_csv.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["id", "x_px", "y_px", "score", "bbox_x", "bbox_y", "bbox_w", "bbox_h"])
+            for index, det in enumerate(detections):
+                if detect_cfg.corner_mode == "tl_bl_br" and len(detections) >= 3 and index < 3:
+                    fid_id = ["TL", "BL", "BR"][index]
+                else:
+                    fid_id = f"F{index + 1}"
+                writer.writerow(
+                    [
+                        fid_id,
+                        f"{det.x_px:.4f}",
+                        f"{det.y_px:.4f}",
+                        f"{det.score:.4f}",
+                        det.bbox_px[0],
+                        det.bbox_px[1],
+                        det.bbox_px[2],
+                        det.bbox_px[3],
+                    ]
+                )
+
+        fiducials_annot = out_dir / "fiducials_annot.png"
+        annotated = annotate_fiducials(image, detections)
+        if not cv2.imwrite(str(fiducials_annot), annotated):
+            raise ValueError(f"Failed to write fiducial annotation image: {fiducials_annot}")
+
+        logger.info("Detected %d fiducials", len(detections))
+
+        # 2) Register to GDS
+        logger.info("Step 2/6: register to GDS")
+        px_table = load_fiducials_csv(fiducials_px_csv)
+        if args.fiducials_gds is None:
+            inferred = infer_corner_fiducials_from_gds_mask(
+                ingested_raster.mask,
+                pixel_to_gds_affine=ingested_raster.pixel_to_gds_affine,
+                min_component_area_px=80,
+            )
+            fiducials_gds_csv = out_dir / "fiducials_gds_auto.csv"
+            with fiducials_gds_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "layout_x_um", "layout_y_um"])
+                for fid, point in zip(inferred.ids, inferred.points_um, strict=False):
+                    writer.writerow([fid, f"{point[0]:.6f}", f"{point[1]:.6f}"])
+            gds_auto_debug = out_dir / "gds_fiducials_auto.png"
+            if not cv2.imwrite(str(gds_auto_debug), inferred.debug_overlay_bgr):
+                raise ValueError(f"Failed to write auto GDS fiducial debug image: {gds_auto_debug}")
+            logger.info("Auto-inferred GDS fiducials written to %s", fiducials_gds_csv)
+            gds_table = load_fiducials_csv(fiducials_gds_csv)
+        else:
+            gds_table = load_fiducials_csv(args.fiducials_gds)
+
+        frac_inside = _fraction_points_in_bbox(gds_table.points, ingested_bbox, pad_um=1.0)
+        _render_gds_debug_with_points(
+            gds_mask=ingested_raster.mask,
+            bbox_um=ingested_bbox,
+            pixel_size_um=cfg_pixel_size_um,
+            points_um=gds_table.points,
+            out_path=out_dir / "gds_ingested_with_fiducials.png",
+        )
+        if frac_inside < 0.5:
+            raise ValueError(
+                "Most fiducials_gds points are outside ingested GDS bbox. "
+                "fiducials_gds.csv likely uses a different coordinate frame than design.gds. "
+                f"inside_fraction={frac_inside:.2f}, bbox_um={ingested_bbox}"
+            )
+        matched = match_fiducials(px_table, gds_table, method="auto", gate=0.75)
+        fit = estimate_affine_ransac(
+            matched.image_px,
+            matched.gds_um,
+            ids=matched.ids,
+            ransac_reproj_threshold_um=0.6,
+            model="affine",
+        )
+        inlier_idx, outlier_idx = split_inlier_outlier_indices(fit.inlier_mask)
+        logger.info("Registration inliers=%d outliers=%d", len(inlier_idx), len(outlier_idx))
+
+        excluded_csv = out_dir / "fiducials_excluded.csv"
+        with excluded_csv.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["id", "image_x_px", "image_y_px", "nominal_x_um", "nominal_y_um"])
+            for i in outlier_idx:
+                writer.writerow(
+                    [
+                        matched.ids[i],
+                        f"{matched.image_px[i, 0]:.6f}",
+                        f"{matched.image_px[i, 1]:.6f}",
+                        f"{matched.gds_um[i, 0]:.6f}",
+                        f"{matched.gds_um[i, 1]:.6f}",
+                    ]
+                )
+
+        bbox_um = ingested_bbox
+
+        if bool(cfg.thresholds.get("ecc_refine", 0.0)) or bool(cfg.thresholds.get("ecc_refine_enabled", 0.0)):
+            logger.info("Applying ECC refinement from config")
+            design_polys = read_gds_polygons(args.gds)
+            design_raster = rasterize_polygons_cached(
+                design_polys,
+                pixel_size_um=cfg_pixel_size_um,
+                bbox_um=bbox_um,
+                cache_dir=out_dir / ".cache_raster",
+                cache_tag=f"{args.gds}:{bbox_um}:{cfg_pixel_size_um}",
+            )
+            fit_transform, ecc_cc = refine_affine_with_ecc(
+                image=image,
+                transform_px_to_um=fit.transform_px_to_um,
+                design_mask_gds_frame=design_raster.mask * 255,
+                bbox_um=bbox_um,
+                pixel_size_um=cfg_pixel_size_um,
+                number_of_iterations=100,
+            )
+            fit = fit.__class__(transform_px_to_um=fit_transform, inlier_mask=fit.inlier_mask, residuals=fit.residuals)
+            logger.info("ECC correlation coefficient: %.6f", ecc_cc if np.isfinite(ecc_cc) else float("nan"))
+
+        pixel_size_um = estimate_pixel_size_um(fit.transform_px_to_um)
+        logger.info(
+            "Warp pixel size estimated from affine: %.6f um/px (config: %.6f um/px)",
+            pixel_size_um,
+            cfg_pixel_size_um,
+        )
+        warped = warp_image_to_gds(image, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
+        _render_warped_fiducials_debug(
+            warped_image=warped.warped_image,
+            image_points_px=matched.image_px,
+            gds_points_um=matched.gds_um,
+            transform_px_to_um=fit.transform_px_to_um,
+            bbox_um=bbox_um,
+            pixel_size_um=pixel_size_um,
+            out_path=out_dir / "warped_fiducials_debug.png",
+        )
+        bbox_full_um = _expanded_bbox_with_image_footprint(
+            image_shape_hw=(image.shape[0], image.shape[1]),
+            transform_px_to_um=fit.transform_px_to_um,
+            bbox_um=bbox_um,
+            margin_um=1.0,
+        )
+        warped_full = warp_image_to_gds(image, fit.transform_px_to_um, bbox_um=bbox_full_um, pixel_size_um=pixel_size_um)
+        _render_warped_fiducials_debug(
+            warped_image=warped_full.warped_image,
+            image_points_px=matched.image_px,
+            gds_points_um=matched.gds_um,
+            transform_px_to_um=fit.transform_px_to_um,
+            bbox_um=bbox_full_um,
+            pixel_size_um=pixel_size_um,
+            out_path=out_dir / "warped_fiducials_debug_full.png",
+        )
+        _render_image_fiducials_debug(
+            image=image,
+            image_points_px=matched.image_px,
+            gds_points_um=matched.gds_um,
+            transform_px_to_um=fit.transform_px_to_um,
+            out_path=out_dir / "image_fiducials_debug.png",
+        )
+
+        transform_path = out_dir / "transform.json"
+        transform_full_path = out_dir / "transform_full.json"
+        residuals_path = out_dir / "residuals.csv"
+        warped_path = out_dir / "warped_to_gds.png"
+        warped_full_path = out_dir / "warped_to_gds_full.png"
+        residual_plot_path = out_dir / "residuals_quiver.png"
+
+        transform_payload = {
+            "transform_px_to_um": fit.transform_px_to_um.tolist(),
+            "linear_2x2": fit.transform_px_to_um[:2, :2].tolist(),
+            "offset_um": fit.transform_px_to_um[:2, 2].tolist(),
+            "rms_um": fit.residuals.rms_um,
+            "inlier_count": int(np.sum(fit.inlier_mask)),
+            "num_points": int(len(matched.ids)),
+            "pixel_size_um": float(pixel_size_um),
+            "bbox_um": {
+                "xmin": bbox_um[0],
+                "ymin": bbox_um[1],
+                "xmax": bbox_um[2],
+                "ymax": bbox_um[3],
+            },
+        }
+        transform_path.write_text(json.dumps(transform_payload, indent=2), encoding="utf-8")
+        transform_full_payload = {
+            **transform_payload,
+            "bbox_um": {
+                "xmin": bbox_full_um[0],
+                "ymin": bbox_full_um[1],
+                "xmax": bbox_full_um[2],
+                "ymax": bbox_full_um[3],
+            },
+        }
+        transform_full_path.write_text(json.dumps(transform_full_payload, indent=2), encoding="utf-8")
+
+        with residuals_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "id",
+                    "image_x_px",
+                    "image_y_px",
+                    "nominal_x_um",
+                    "nominal_y_um",
+                    "predicted_x_um",
+                    "predicted_y_um",
+                    "residual_x_um",
+                    "residual_y_um",
+                    "residual_norm_um",
+                    "inlier",
+                ]
+            )
+            for i, fid in enumerate(matched.ids):
+                rx = float(fit.residuals.residuals_um[i, 0])
+                ry = float(fit.residuals.residuals_um[i, 1])
+                writer.writerow(
+                    [
+                        fid,
+                        f"{matched.image_px[i, 0]:.6f}",
+                        f"{matched.image_px[i, 1]:.6f}",
+                        f"{matched.gds_um[i, 0]:.6f}",
+                        f"{matched.gds_um[i, 1]:.6f}",
+                        f"{fit.residuals.predicted_um[i, 0]:.6f}",
+                        f"{fit.residuals.predicted_um[i, 1]:.6f}",
+                        f"{rx:.6f}",
+                        f"{ry:.6f}",
+                        f"{np.hypot(rx, ry):.6f}",
+                        int(fit.inlier_mask[i]),
+                    ]
+                )
+
+        if not cv2.imwrite(str(warped_path), warped.warped_image):
+            raise ValueError(f"Failed to write warped image: {warped_path}")
+        if not cv2.imwrite(str(warped_full_path), warped_full.warped_image):
+            raise ValueError(f"Failed to write full warped image: {warped_full_path}")
+
+        _save_residual_quiver(
+            residual_plot_path,
+            nominal_um=matched.gds_um,
+            residual_um=fit.residuals.residuals_um,
+            inlier_mask=fit.inlier_mask,
+            rms_um=fit.residuals.rms_um,
+        )
+
+        # 3) QC report
+        logger.info("Step 3/6: generate QC report")
+        qc_report = out_dir / "qc_report.html"
+        generate_qc_report(
+            image_path=preproc_path,
+            gds_path=args.gds,
+            transform_path=transform_full_path,
+            out_html=qc_report,
+            warped_image_path=warped_full_path,
+            open_browser=False,
+        )
+
+        # 4/5) Extract printed GDS and compare (optional extraction)
+        logger.info("Step 4/6 and 5/6: extract printed GDS and compare")
+        compare_dir = out_dir / "compare"
+        printed_gds = out_dir / "printed_from_image.gds"
+        printed_mask = out_dir / "printed_mask.png"
+        if not args.skip_printed_gds:
+            extract_printed_gds_from_warped(
+                warped_image_path=warped_path,
+                out_gds_path=printed_gds,
+                debug_mask_path=printed_mask,
+                transform_json_path=transform_path,
+                layer=101,
+            )
+            compare_step = max(0.005, float(cfg.thresholds.get("xor_bias_step_nm", 20.0) / 1000.0))
+            compare_gds_files(
+                gds_a=args.gds,
+                gds_b=printed_gds,
+                out_dir=compare_dir,
+                bias_min_um=-1.0,
+                bias_max_um=1.0,
+                bias_step_um=compare_step,
+            )
+
+        # 6) Optional CD/gap metrology
+        if args.enable_cd:
+            logger.info("Step 6/6: run CD/gap metrology")
+            if "/" in args.cd_layer:
+                layer_part, datatype_part = args.cd_layer.split("/", maxsplit=1)
+                cd_layer = int(layer_part)
+                cd_datatype = int(datatype_part)
+            else:
+                cd_layer = int(args.cd_layer)
+                cd_datatype = 0
+
+            run_measure_cd_cli(
+                warped_image_path=warped_path,
+                gds_path=args.gds,
+                layer=cd_layer,
+                datatype=cd_datatype,
+                out_csv_path=out_dir / "cd_metrics.csv",
+                debug_path=out_dir / "cd_debug.png",
+                transform_json_path=transform_path,
+            )
+
+        print(f"Run complete: {out_dir}")
+        print(f"transform.json: {transform_path}")
+        print(f"transform_full.json: {transform_full_path}")
+        print(f"residuals.csv: {residuals_path}")
+        print(f"qc_report.html: {qc_report}")
+        print(f"gds_ingested.png: {ingested_png}")
+        print(f"gds_ingested_with_fiducials.png: {out_dir / 'gds_ingested_with_fiducials.png'}")
+        print(f"warped_to_gds_full.png: {warped_full_path}")
+        print(f"warped_fiducials_debug.png: {out_dir / 'warped_fiducials_debug.png'}")
+        print(f"warped_fiducials_debug_full.png: {out_dir / 'warped_fiducials_debug_full.png'}")
+        print(f"image_fiducials_debug.png: {out_dir / 'image_fiducials_debug.png'}")
+        if args.fiducials_gds is None:
+            print(f"fiducials_gds_auto.csv: {out_dir / 'fiducials_gds_auto.csv'}")
+            print(f"gds_fiducials_auto.png: {out_dir / 'gds_fiducials_auto.png'}")
+        if not args.skip_printed_gds:
+            print(f"printed_from_image.gds: {printed_gds}")
+            print(f"compare metrics: {compare_dir / 'metrics.csv'}")
+        if args.enable_cd:
+            print(f"cd_metrics.csv: {out_dir / 'cd_metrics.csv'}")
+        return 0
+
+    if args.command == "gds-rasterize":
+        logger.info("Rasterizing GDS polygons")
+        layers = _parse_layers_arg(args.layers)
+        polygons = read_gds_polygons(args.gds, cell_name=args.cell_name, layers=layers)
+        bbox_um = _resolve_raster_bbox(args, polygons)
+        raster = rasterize_polygons_cached(
+            polygons,
+            pixel_size_um=args.pixel_size_um,
+            bbox_um=bbox_um,
+            cache_dir=args.cache_dir,
+            cache_tag=f"{args.gds}:{args.cell_name}:{layers}",
+        )
+
+        ensure_parent(args.out)
+        if not cv2.imwrite(str(args.out), raster.mask * 255):
+            raise ValueError(f"Failed to write mask image: {args.out}")
+
+        meta_path = args.out.with_suffix(".json")
+        metadata = {
+            "gds_path": str(args.gds),
+            "cell_name": args.cell_name,
+            "layers": layers,
+            "pixel_size_um": args.pixel_size_um,
+            "bbox_um": {
+                "xmin": bbox_um[0],
+                "ymin": bbox_um[1],
+                "xmax": bbox_um[2],
+                "ymax": bbox_um[3],
+            },
+            "mask_shape": [int(raster.mask.shape[0]), int(raster.mask.shape[1])],
+            "pixel_to_gds_affine": raster.pixel_to_gds_affine.tolist(),
+        }
+        ensure_parent(meta_path)
+        meta_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        print(f"Wrote raster mask: {args.out}")
+        print(f"Wrote raster metadata: {meta_path}")
+        return 0
+
+    if args.command == "detect-fiducials":
+        image = load_microscope_image(args.image)
+        config = FiducialSpec(
+            expected_size_px=args.expected_size_px,
+            search_radius_px=args.search_radius_px,
+            min_contrast=args.min_contrast,
+            min_score=args.min_score,
+            max_detections=args.max_detections,
+            expected_count=args.expected_count,
+            corner_mode=args.corner_mode,
+            exclude_bottom_frac=args.exclude_bottom_frac,
+        )
+        detections = detect_fiducials(image, config=config)
+
+        ensure_parent(args.csv)
+        with args.csv.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["id", "x_px", "y_px", "score", "bbox_x", "bbox_y", "bbox_w", "bbox_h"])
+            for index, det in enumerate(detections):
+                if config.corner_mode == "tl_bl_br" and len(detections) >= 3 and index < 3:
+                    fid_id = ["TL", "BL", "BR"][index]
+                else:
+                    fid_id = str(index)
+                writer.writerow(
+                    [
+                        fid_id,
+                        f"{det.x_px:.4f}",
+                        f"{det.y_px:.4f}",
+                        f"{det.score:.4f}",
+                        det.bbox_px[0],
+                        det.bbox_px[1],
+                        det.bbox_px[2],
+                        det.bbox_px[3],
+                    ]
+                )
+
+        annotated = annotate_fiducials(image, detections)
+        ensure_parent(args.out)
+        if not cv2.imwrite(str(args.out), annotated):
+            raise ValueError(f"Failed to write annotated image: {args.out}")
+
+        print(f"Detections: {len(detections)}")
+        print(f"Wrote annotated image: {args.out}")
+        print(f"Wrote detections CSV: {args.csv}")
+        return 0
+
+    if args.command == "register":
+        logger.info("Registering image to GDS using fiducials")
+        image = load_microscope_image(args.image)
+        px_table = load_fiducials_csv(args.fiducials_px)
+        gds_table = load_fiducials_csv(args.fiducials_gds)
+        if args.gds is not None:
+            polys = read_gds_polygons(args.gds)
+            bbox = compute_bbox_from_polygons(polys, margin_um=0.0)
+            frac_inside = _fraction_points_in_bbox(gds_table.points, bbox, pad_um=1.0)
+            if frac_inside < 0.5:
+                logger.warning(
+                    "Most fiducials_gds points are outside ingested GDS bbox. "
+                    "CSV and GDS may use different coordinate frames (inside_fraction=%.2f).",
+                    frac_inside,
+                )
+        matched = match_fiducials(
+            px_table,
+            gds_table,
+            method=args.match_method,
+            gate=args.match_gate,
+        )
+
+        fit = estimate_affine_ransac(
+            matched.image_px,
+            matched.gds_um,
+            ids=matched.ids,
+            ransac_reproj_threshold_um=args.ransac_threshold_um,
+            model="affine",
+        )
+        inlier_idx, outlier_idx = split_inlier_outlier_indices(fit.inlier_mask)
+        pixel_size_um = (
+            args.output_pixel_size_um
+            if args.output_pixel_size_um is not None
+            else estimate_pixel_size_um(fit.transform_px_to_um)
+        )
+        if args.gds is not None:
+            design_polys = read_gds_polygons(args.gds)
+            bbox_um = compute_bbox_from_polygons(design_polys, margin_um=args.bbox_margin_um)
+        else:
+            bbox_um = compute_bbox_from_gds_points(matched.gds_um, margin_um=args.bbox_margin_um)
+
+        if args.ecc_refine:
+            if args.gds is None:
+                raise ValueError("--gds is required when --ecc-refine is enabled.")
+            logger.info("Applying ECC refinement")
+            design_polys = read_gds_polygons(args.gds)
+            design_raster = rasterize_polygons_cached(
+                design_polys,
+                pixel_size_um=pixel_size_um,
+                bbox_um=bbox_um,
+                cache_dir=Path(args.out_dir) / ".cache_raster",
+                cache_tag=f"{args.gds}:{bbox_um}:{pixel_size_um}",
+            )
+            refined_transform, ecc_cc = refine_affine_with_ecc(
+                image=image,
+                transform_px_to_um=fit.transform_px_to_um,
+                design_mask_gds_frame=design_raster.mask * 255,
+                bbox_um=bbox_um,
+                pixel_size_um=pixel_size_um,
+                number_of_iterations=args.ecc_iterations,
+            )
+            fit = fit.__class__(
+                transform_px_to_um=refined_transform,
+                inlier_mask=fit.inlier_mask,
+                residuals=fit.residuals,
+            )
+            logger.info("ECC correlation coefficient: %.6f", ecc_cc if np.isfinite(ecc_cc) else float("nan"))
+
+        warped = warp_image_to_gds(image, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
+
+        out_dir = args.out_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        transform_path = out_dir / "transform.json"
+        residuals_path = out_dir / "residuals.csv"
+        warped_path = out_dir / "warped_to_gds.png"
+        residual_plot_path = out_dir / "residuals_quiver.png"
+
+        transform_payload = {
+            "transform_px_to_um": fit.transform_px_to_um.tolist(),
+            "linear_2x2": fit.transform_px_to_um[:2, :2].tolist(),
+            "offset_um": fit.transform_px_to_um[:2, 2].tolist(),
+            "rms_um": fit.residuals.rms_um,
+            "inlier_count": int(np.sum(fit.inlier_mask)),
+            "num_points": int(len(matched.ids)),
+            "pixel_size_um": float(pixel_size_um),
+            "bbox_um": {
+                "xmin": bbox_um[0],
+                "ymin": bbox_um[1],
+                "xmax": bbox_um[2],
+                "ymax": bbox_um[3],
+            },
+        }
+        transform_path.write_text(json.dumps(transform_payload, indent=2), encoding="utf-8")
+
+        with residuals_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "id",
+                    "image_x_px",
+                    "image_y_px",
+                    "nominal_x_um",
+                    "nominal_y_um",
+                    "predicted_x_um",
+                    "predicted_y_um",
+                    "residual_x_um",
+                    "residual_y_um",
+                    "residual_norm_um",
+                    "inlier",
+                ]
+            )
+            for i, fid in enumerate(matched.ids):
+                rx = float(fit.residuals.residuals_um[i, 0])
+                ry = float(fit.residuals.residuals_um[i, 1])
+                writer.writerow(
+                    [
+                        fid,
+                        f"{matched.image_px[i, 0]:.6f}",
+                        f"{matched.image_px[i, 1]:.6f}",
+                        f"{matched.gds_um[i, 0]:.6f}",
+                        f"{matched.gds_um[i, 1]:.6f}",
+                        f"{fit.residuals.predicted_um[i, 0]:.6f}",
+                        f"{fit.residuals.predicted_um[i, 1]:.6f}",
+                        f"{rx:.6f}",
+                        f"{ry:.6f}",
+                        f"{np.hypot(rx, ry):.6f}",
+                        int(fit.inlier_mask[i]),
+                    ]
+                )
+
+        excluded_path = args.excluded_out if args.excluded_out is not None else out_dir / "fiducials_excluded.csv"
+        with Path(excluded_path).open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["id", "image_x_px", "image_y_px", "nominal_x_um", "nominal_y_um"])
+            for i in outlier_idx:
+                writer.writerow(
+                    [
+                        matched.ids[i],
+                        f"{matched.image_px[i, 0]:.6f}",
+                        f"{matched.image_px[i, 1]:.6f}",
+                        f"{matched.gds_um[i, 0]:.6f}",
+                        f"{matched.gds_um[i, 1]:.6f}",
+                    ]
+                )
+
+        if not cv2.imwrite(str(warped_path), warped.warped_image):
+            raise ValueError(f"Failed to write warped image: {warped_path}")
+
+        _save_residual_quiver(
+            residual_plot_path,
+            nominal_um=matched.gds_um,
+            residual_um=fit.residuals.residuals_um,
+            inlier_mask=fit.inlier_mask,
+            rms_um=fit.residuals.rms_um,
+        )
+
+        print(f"Wrote transform: {transform_path}")
+        print(f"Wrote residuals: {residuals_path}")
+        print(f"Wrote warped image: {warped_path}")
+        print(f"Wrote residual plot: {residual_plot_path}")
+        print(f"Wrote excluded fiducials: {excluded_path}")
+        print(f"Inliers: {len(inlier_idx)} Outliers: {len(outlier_idx)}")
+        print(f"RMS residual: {fit.residuals.rms_um:.4f} um")
+        return 0
+
+    if args.command == "qc-report":
+        layers = _parse_layers_arg(args.layers)
+        report_path = generate_qc_report(
+            image_path=args.image,
+            gds_path=args.gds,
+            transform_path=args.transform,
+            out_html=args.out,
+            cell_name=args.cell_name,
+            layers=layers,
+            open_browser=not args.no_open,
+        )
+        print(f"Wrote QC report: {report_path}")
+        return 0
+
+    if args.command == "extract-printed-gds":
+        out_gds, mask, polygons_um = extract_printed_gds_from_warped(
+            warped_image_path=args.warped_image,
+            out_gds_path=args.out,
+            debug_mask_path=args.debug,
+            transform_json_path=args.transform_json,
+            design_prior_mask_path=args.design_prior_mask,
+            layer=args.layer,
+            min_component_area_px=args.min_component_area_px,
+            min_polygon_area_px=args.min_polygon_area_px,
+            simplify_tolerance_px=args.simplify_tolerance_px,
+        )
+        print(f"Wrote printed GDS: {out_gds}")
+        if args.debug is not None:
+            print(f"Wrote debug mask: {args.debug}")
+        print(f"Extracted polygons: {len(polygons_um)}")
+        print(f"Mask foreground pixels: {int(np.sum(mask > 0))}")
+        return 0
+
+    if args.command == "gds-compare":
+        layers_a = _parse_layers_arg(args.layers_a)
+        layers_b = _parse_layers_arg(args.layers_b)
+        result = compare_gds_files(
+            gds_a=args.gds_a,
+            gds_b=args.gds_b,
+            out_dir=args.out,
+            cell_name_a=args.cell_name_a,
+            cell_name_b=args.cell_name_b,
+            layers_a=layers_a,
+            layers_b=layers_b,
+            bias_min_um=args.bias_min_um,
+            bias_max_um=args.bias_max_um,
+            bias_step_um=args.bias_step_um,
+            xor_layer=args.xor_layer,
+            local_bias_tile_um=args.local_bias_tile_um,
+        )
+        print(f"Wrote metrics: {Path(args.out) / 'metrics.csv'}")
+        print(f"Wrote XOR GDS: {Path(args.out) / 'xor_result.gds'}")
+        print(f"Wrote bias plot: {Path(args.out) / 'xor_vs_bias.png'}")
+        print(f"XOR area (um^2): {result.xor_area_um2:.6f}")
+        print(f"XOR area fraction: {result.xor_area_fraction:.6f}")
+        print(f"Best-fit bias (um): {result.best_fit_bias_um:.6f}")
+        if result.local_bias_csv is not None:
+            print(f"Wrote local bias CSV: {result.local_bias_csv}")
+        if result.local_bias_plot is not None:
+            print(f"Wrote local bias map: {result.local_bias_plot}")
+        return 0
+
+    if args.command == "measure-cd":
+        if "/" in args.layer:
+            layer_part, datatype_part = args.layer.split("/", maxsplit=1)
+            layer = int(layer_part)
+            datatype = int(datatype_part)
+        else:
+            layer = int(args.layer)
+            datatype = 0
+
+        csv_path, dbg_path, features, gaps = run_measure_cd_cli(
+            warped_image_path=args.warped_image,
+            gds_path=args.gds,
+            layer=layer,
+            datatype=datatype,
+            out_csv_path=args.out,
+            debug_path=args.debug,
+            transform_json_path=args.transform_json,
+            cell_name=args.cell_name,
+        )
+        print(f"Wrote CD metrics: {csv_path}")
+        print(f"Wrote debug image: {dbg_path}")
+        print(f"Measured features: {len(features)}")
+        print(f"Measured gaps: {len(gaps)}")
+        return 0
+
+    parser.error(f"Unknown command: {args.command}")
+    return 2

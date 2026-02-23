@@ -1,0 +1,521 @@
+"""Affine registration from image pixels to GDS microns."""
+
+from __future__ import annotations
+
+import csv
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
+
+
+@dataclass(frozen=True)
+class FiducialTable:
+    """Named XY point table."""
+
+    ids: list[str]
+    points: np.ndarray
+
+
+@dataclass(frozen=True)
+class MatchedFiducials:
+    """Matched fiducial correspondences used for registration."""
+
+    ids: list[str]
+    image_px: np.ndarray
+    gds_um: np.ndarray
+
+
+@dataclass(frozen=True)
+class ResidualSummary:
+    """Residual vectors and aggregate error for fitted transform."""
+
+    ids: list[str]
+    predicted_um: np.ndarray
+    residuals_um: np.ndarray
+    rms_um: float
+
+
+@dataclass(frozen=True)
+class RegistrationFit:
+    """Estimated affine transform and diagnostics."""
+
+    transform_px_to_um: np.ndarray
+    inlier_mask: np.ndarray
+    residuals: ResidualSummary
+
+
+@dataclass(frozen=True)
+class WarpResult:
+    """Warped image in GDS frame with output metadata."""
+
+    warped_image: np.ndarray
+    bbox_um: tuple[float, float, float, float]
+    pixel_size_um: float
+
+
+LOGGER = logging.getLogger(__name__)
+_CORNER_LABELS = ("TL", "TR", "BL", "BR")
+
+
+def _select_xy_columns(fieldnames: list[str]) -> tuple[str, str]:
+    x_candidates = ["x_px", "image_x_px", "x_um", "layout_x_um", "x"]
+    y_candidates = ["y_px", "image_y_px", "y_um", "layout_y_um", "y"]
+    x_col = next((name for name in x_candidates if name in fieldnames), None)
+    y_col = next((name for name in y_candidates if name in fieldnames), None)
+    if x_col is None or y_col is None:
+        raise ValueError(
+            f"CSV must contain X/Y columns from {x_candidates} and {y_candidates}. Found: {fieldnames}"
+        )
+    return x_col, y_col
+
+
+def load_fiducials_csv(path: str | Path) -> FiducialTable:
+    """Load fiducials CSV and normalize to (id, x, y)."""
+    csv_path = Path(path)
+    if not csv_path.exists():
+        raise ValueError(f"Fiducials CSV does not exist: {csv_path}")
+
+    ids: list[str] = []
+    points: list[tuple[float, float]] = []
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None:
+            raise ValueError(f"CSV has no header row: {csv_path}")
+        x_col, y_col = _select_xy_columns(reader.fieldnames)
+        has_id = "id" in reader.fieldnames
+
+        for idx, row in enumerate(reader):
+            try:
+                x = float(row[x_col])
+                y = float(row[y_col])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid numeric row in {csv_path}: row {idx + 2}") from exc
+            ids.append(str(row["id"]) if has_id and row.get("id") not in (None, "") else str(idx))
+            points.append((x, y))
+
+    if len(points) < 3:
+        raise ValueError(f"Need at least 3 fiducials for affine registration. File: {csv_path}")
+
+    return FiducialTable(ids=ids, points=np.asarray(points, dtype=np.float64))
+
+
+def _match_by_id(px_table: FiducialTable, gds_table: FiducialTable) -> MatchedFiducials | None:
+    px_index = {fid: i for i, fid in enumerate(px_table.ids)}
+    gds_index = {fid: i for i, fid in enumerate(gds_table.ids)}
+    common = sorted(set(px_index).intersection(gds_index))
+    if len(common) < 3:
+        return None
+
+    px_idx = [px_index[fid] for fid in common]
+    gds_idx = [gds_index[fid] for fid in common]
+    return MatchedFiducials(
+        ids=common,
+        image_px=px_table.points[px_idx],
+        gds_um=gds_table.points[gds_idx],
+    )
+
+
+def _infer_corner_indices(points: np.ndarray) -> dict[str, int]:
+    """Infer TL/TR/BL/BR indices from point cloud extents in Cartesian coordinates."""
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 3:
+        raise ValueError("points must be Nx2 with N>=3")
+
+    min_x = float(np.min(pts[:, 0]))
+    max_x = float(np.max(pts[:, 0]))
+    min_y = float(np.min(pts[:, 1]))
+    max_y = float(np.max(pts[:, 1]))
+    targets = {
+        "TL": np.array([min_x, max_y], dtype=np.float64),
+        "TR": np.array([max_x, max_y], dtype=np.float64),
+        "BL": np.array([min_x, min_y], dtype=np.float64),
+        "BR": np.array([max_x, min_y], dtype=np.float64),
+    }
+
+    available = set(range(pts.shape[0]))
+    mapping: dict[str, int] = {}
+    for label in _CORNER_LABELS:
+        if not available:
+            break
+        target = targets[label]
+        best_idx = min(
+            available,
+            key=lambda i: float(np.hypot(pts[i, 0] - target[0], pts[i, 1] - target[1])),
+        )
+        mapping[label] = int(best_idx)
+        available.remove(best_idx)
+    return mapping
+
+
+def _match_by_corner_labels(px_table: FiducialTable, gds_table: FiducialTable) -> MatchedFiducials | None:
+    """Match when image CSV provides TL/BL/BR-like labels but GDS uses generic IDs."""
+    px_index = {str(fid).strip().upper(): i for i, fid in enumerate(px_table.ids)}
+    if not {"TL", "BL", "BR"}.issubset(px_index):
+        return None
+
+    gds_corner_idx = _infer_corner_indices(gds_table.points)
+    if not {"TL", "BL", "BR"}.issubset(gds_corner_idx):
+        return None
+
+    labels = ["TL", "BL", "BR"]
+    px_idx = [px_index[label] for label in labels]
+    g_idx = [gds_corner_idx[label] for label in labels]
+    return MatchedFiducials(
+        ids=labels,
+        image_px=px_table.points[px_idx],
+        gds_um=gds_table.points[g_idx],
+    )
+
+
+def _match_by_order(px_table: FiducialTable, gds_table: FiducialTable) -> MatchedFiducials:
+    n = min(px_table.points.shape[0], gds_table.points.shape[0])
+    ids = [f"pair_{i}" for i in range(n)]
+    return MatchedFiducials(ids=ids, image_px=px_table.points[:n], gds_um=gds_table.points[:n])
+
+
+def _scaled_points(points: np.ndarray) -> np.ndarray:
+    center = points.mean(axis=0)
+    centered = points - center
+    radius = float(np.sqrt(np.mean(np.sum(centered**2, axis=1))))
+    scale = radius if radius > 1e-9 else 1.0
+    return centered / scale
+
+
+def _match_by_hungarian(px_table: FiducialTable, gds_table: FiducialTable, gate: float) -> MatchedFiducials:
+    px_n = _scaled_points(px_table.points)
+    gds_n = _scaled_points(gds_table.points)
+
+    cost = np.linalg.norm(px_n[:, None, :] - gds_n[None, :, :], axis=2)
+    row_ind, col_ind = linear_sum_assignment(cost)
+    keep = cost[row_ind, col_ind] <= gate
+
+    if int(np.sum(keep)) < 3:
+        raise ValueError("Hungarian matching found fewer than 3 gated correspondences.")
+
+    px_idx = row_ind[keep]
+    gds_idx = col_ind[keep]
+    ids = [f"pair_{i}" for i in range(len(px_idx))]
+    return MatchedFiducials(ids=ids, image_px=px_table.points[px_idx], gds_um=gds_table.points[gds_idx])
+
+
+def _match_by_nearest(px_table: FiducialTable, gds_table: FiducialTable, gate: float) -> MatchedFiducials:
+    px_n = _scaled_points(px_table.points)
+    gds_n = _scaled_points(gds_table.points)
+
+    tree = cKDTree(gds_n)
+    dist, idx = tree.query(px_n, k=1)
+
+    used: set[int] = set()
+    selected: list[tuple[int, int]] = []
+    for px_i in np.argsort(dist):
+        g_i = int(idx[px_i])
+        if g_i in used or float(dist[px_i]) > gate:
+            continue
+        used.add(g_i)
+        selected.append((int(px_i), g_i))
+
+    if len(selected) < 3:
+        raise ValueError("Nearest-neighbor matching found fewer than 3 gated correspondences.")
+
+    px_idx = np.array([s[0] for s in selected], dtype=int)
+    gds_idx = np.array([s[1] for s in selected], dtype=int)
+    ids = [f"pair_{i}" for i in range(len(px_idx))]
+    return MatchedFiducials(ids=ids, image_px=px_table.points[px_idx], gds_um=gds_table.points[gds_idx])
+
+
+def match_fiducials(
+    fiducials_px: FiducialTable,
+    fiducials_gds: FiducialTable,
+    method: str = "auto",
+    gate: float = 0.75,
+) -> MatchedFiducials:
+    """Match detected and nominal fiducials using ID/order/assignment methods."""
+    if method not in {"auto", "id", "ordered", "hungarian", "nearest"}:
+        raise ValueError(f"Unsupported matching method: {method}")
+
+    if method in {"auto", "id"}:
+        by_id = _match_by_id(fiducials_px, fiducials_gds)
+        if by_id is not None:
+            return by_id
+        by_corner = _match_by_corner_labels(fiducials_px, fiducials_gds)
+        if by_corner is not None:
+            LOGGER.info("Using inferred corner-label matching (TL/BL/BR).")
+            return by_corner
+        if method == "id":
+            raise ValueError("No shared IDs found between fiducials CSV files.")
+
+    if method == "ordered":
+        if fiducials_px.points.shape[0] != fiducials_gds.points.shape[0]:
+            raise ValueError("Ordered matching requires equal-length fiducial lists.")
+        return _match_by_order(fiducials_px, fiducials_gds)
+
+    if method == "hungarian":
+        return _match_by_hungarian(fiducials_px, fiducials_gds, gate=gate)
+
+    if method == "nearest":
+        return _match_by_nearest(fiducials_px, fiducials_gds, gate=gate)
+
+    try:
+        return _match_by_hungarian(fiducials_px, fiducials_gds, gate=gate)
+    except ValueError:
+        try:
+            return _match_by_nearest(fiducials_px, fiducials_gds, gate=gate)
+        except ValueError:
+            if fiducials_px.points.shape[0] == fiducials_gds.points.shape[0]:
+                return _match_by_order(fiducials_px, fiducials_gds)
+            raise
+
+
+def points_apply_transform(points_xy: np.ndarray, transform_px_to_um: np.ndarray) -> np.ndarray:
+    """Apply homogeneous 3x3 transform to Nx2 point array."""
+    points = np.asarray(points_xy, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError("points_xy must be an Nx2 array.")
+    if transform_px_to_um.shape != (3, 3):
+        raise ValueError("transform_px_to_um must be 3x3.")
+
+    hom = np.column_stack([points, np.ones((points.shape[0], 1), dtype=np.float64)])
+    transformed = (transform_px_to_um @ hom.T).T
+    return transformed[:, :2]
+
+
+def estimate_affine_ransac(
+    image_points_px: np.ndarray,
+    gds_points_um: np.ndarray,
+    ids: list[str] | None = None,
+    ransac_reproj_threshold_um: float = 0.6,
+    confidence: float = 0.99,
+    max_iters: int = 5000,
+    model: str = "affine",
+) -> RegistrationFit:
+    """Estimate affine transform from image pixels to GDS microns using RANSAC."""
+    src = np.asarray(image_points_px, dtype=np.float64)
+    dst = np.asarray(gds_points_um, dtype=np.float64)
+    if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 2 or src.shape[0] < 3:
+        raise ValueError("image_points_px and gds_points_um must be Nx2 with N>=3 and matching shape.")
+
+    if model not in {"affine", "similarity"}:
+        raise ValueError("model must be 'affine' or 'similarity'")
+
+    # With exactly 3 points and affine model, solve deterministically so all
+    # correspondences are satisfied exactly (if non-degenerate).
+    if src.shape[0] == 3 and model == "affine":
+        affine_2x3 = cv2.getAffineTransform(src.astype(np.float32), dst.astype(np.float32)).astype(np.float64)
+        inliers = np.ones((src.shape[0], 1), dtype=np.uint8)
+    # With 3 points for similarity, avoid random sampling and use all points.
+    elif src.shape[0] <= 3 and model == "similarity":
+        affine_2x3, _ = cv2.estimateAffinePartial2D(
+            src,
+            dst,
+            method=cv2.LMEDS,
+            refineIters=50,
+        )
+        inliers = np.ones((src.shape[0], 1), dtype=np.uint8)
+    elif src.shape[0] <= 3:
+        affine_2x3, _ = cv2.estimateAffine2D(
+            src,
+            dst,
+            method=cv2.LMEDS,
+            refineIters=50,
+        )
+        inliers = np.ones((src.shape[0], 1), dtype=np.uint8)
+    elif model == "similarity":
+        affine_2x3, inliers = cv2.estimateAffinePartial2D(
+            src,
+            dst,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=ransac_reproj_threshold_um,
+            confidence=confidence,
+            maxIters=max_iters,
+            refineIters=50,
+        )
+    else:
+        affine_2x3, inliers = cv2.estimateAffine2D(
+            src,
+            dst,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=ransac_reproj_threshold_um,
+            confidence=confidence,
+            maxIters=max_iters,
+            refineIters=50,
+        )
+
+    if affine_2x3 is None:
+        raise ValueError("Affine estimation failed.")
+
+    transform = np.eye(3, dtype=np.float64)
+    transform[:2, :] = affine_2x3
+
+    predicted = points_apply_transform(src, transform)
+    residuals = predicted - dst
+    rms = float(np.sqrt(np.mean(np.sum(residuals**2, axis=1))))
+
+    inlier_mask = np.ones(src.shape[0], dtype=bool) if inliers is None else inliers.reshape(-1).astype(bool)
+    out_ids = ids if ids is not None else [str(i) for i in range(src.shape[0])]
+
+    summary = ResidualSummary(ids=out_ids, predicted_um=predicted, residuals_um=residuals, rms_um=rms)
+    return RegistrationFit(transform_px_to_um=transform, inlier_mask=inlier_mask, residuals=summary)
+
+
+def split_inlier_outlier_indices(inlier_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return integer indices of inliers and outliers."""
+    mask = np.asarray(inlier_mask).astype(bool).reshape(-1)
+    inlier_idx = np.where(mask)[0]
+    outlier_idx = np.where(~mask)[0]
+    return inlier_idx, outlier_idx
+
+
+def estimate_pixel_size_um(transform_px_to_um: np.ndarray) -> float:
+    """Estimate scalar output pixel size from affine linear component."""
+    linear = transform_px_to_um[:2, :2]
+    col0 = float(np.linalg.norm(linear[:, 0]))
+    col1 = float(np.linalg.norm(linear[:, 1]))
+    return max(1e-6, 0.5 * (col0 + col1))
+
+
+def compute_bbox_from_gds_points(points_um: np.ndarray, margin_um: float = 0.0) -> tuple[float, float, float, float]:
+    """Compute XY bounds from nominal GDS fiducial positions."""
+    points = np.asarray(points_um, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 2 or points.shape[0] == 0:
+        raise ValueError("points_um must be a non-empty Nx2 array")
+    min_xy = points.min(axis=0)
+    max_xy = points.max(axis=0)
+    return (
+        float(min_xy[0] - margin_um),
+        float(min_xy[1] - margin_um),
+        float(max_xy[0] + margin_um),
+        float(max_xy[1] + margin_um),
+    )
+
+
+def warp_image_to_gds(
+    image: np.ndarray,
+    transform_px_to_um: np.ndarray,
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+) -> WarpResult:
+    """Warp image into a GDS-aligned raster frame."""
+    if transform_px_to_um.shape != (3, 3):
+        raise ValueError("transform_px_to_um must be 3x3")
+    if pixel_size_um <= 0:
+        raise ValueError("pixel_size_um must be positive")
+
+    xmin, ymin, xmax, ymax = bbox_um
+    if xmax <= xmin or ymax <= ymin:
+        raise ValueError("Invalid bbox_um values")
+
+    width = max(1, int(np.ceil((xmax - xmin) / pixel_size_um)))
+    height = max(1, int(np.ceil((ymax - ymin) / pixel_size_um)))
+
+    gds_pixel_to_um = np.array(
+        [
+            [pixel_size_um, 0.0, xmin + 0.5 * pixel_size_um],
+            [0.0, -pixel_size_um, ymax - 0.5 * pixel_size_um],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+    um_to_px = np.linalg.inv(transform_px_to_um)
+    dst_to_src = um_to_px @ gds_pixel_to_um
+    matrix_2x3 = dst_to_src[:2, :]
+
+    warped = cv2.warpAffine(
+        image,
+        matrix_2x3,
+        dsize=(width, height),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    return WarpResult(warped_image=warped, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
+
+
+def refine_affine_with_ecc(
+    image: np.ndarray,
+    transform_px_to_um: np.ndarray,
+    design_mask_gds_frame: np.ndarray,
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+    number_of_iterations: int = 100,
+    termination_eps: float = 1e-5,
+) -> tuple[np.ndarray, float]:
+    """Refine initial affine by ECC in the warped GDS frame."""
+    if transform_px_to_um.shape != (3, 3):
+        raise ValueError("transform_px_to_um must be 3x3")
+    if design_mask_gds_frame.ndim != 2:
+        raise ValueError("design_mask_gds_frame must be 2D")
+
+    warped = warp_image_to_gds(
+        image=image,
+        transform_px_to_um=transform_px_to_um,
+        bbox_um=bbox_um,
+        pixel_size_um=pixel_size_um,
+    ).warped_image
+
+    warped_gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY) if warped.ndim == 3 else warped
+
+    moving = warped_gray.astype(np.float32)
+    template = (design_mask_gds_frame > 0).astype(np.float32) * 255.0
+    moving = cv2.normalize(moving, None, 0, 255, cv2.NORM_MINMAX)
+
+    warp_ecc = np.eye(2, 3, dtype=np.float32)
+    criteria = (
+        cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
+        int(number_of_iterations),
+        float(termination_eps),
+    )
+
+    try:
+        cc, warp_ecc = cv2.findTransformECC(
+            templateImage=template,
+            inputImage=moving,
+            warpMatrix=warp_ecc,
+            motionType=cv2.MOTION_AFFINE,
+            criteria=criteria,
+            inputMask=None,
+            gaussFiltSize=5,
+        )
+    except cv2.error as exc:
+        LOGGER.warning("ECC refinement failed; returning original transform. %s", exc)
+        return transform_px_to_um.copy(), float("nan")
+
+    ecc_h = np.eye(3, dtype=np.float64)
+    ecc_h[:2, :] = warp_ecc.astype(np.float64)
+
+    xmin, _, _, ymax = bbox_um
+    gds_pixel_to_um = np.array(
+        [
+            [pixel_size_um, 0.0, xmin + 0.5 * pixel_size_um],
+            [0.0, -pixel_size_um, ymax - 0.5 * pixel_size_um],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    um_to_gds_pixel = np.linalg.inv(gds_pixel_to_um)
+    def _compose(ecc_matrix: np.ndarray) -> np.ndarray:
+        return gds_pixel_to_um @ ecc_matrix @ um_to_gds_pixel @ transform_px_to_um
+
+    candidate_a = _compose(ecc_h)
+    candidate_b = _compose(np.linalg.inv(ecc_h))
+
+    def _mismatch(transform: np.ndarray) -> float:
+        warped_c = warp_image_to_gds(
+            image=image,
+            transform_px_to_um=transform,
+            bbox_um=bbox_um,
+            pixel_size_um=pixel_size_um,
+        ).warped_image
+        if warped_c.ndim == 3:
+            warped_c = cv2.cvtColor(warped_c, cv2.COLOR_BGR2GRAY)
+        return float(np.mean(np.abs(warped_c.astype(np.float32) - template.astype(np.float32))))
+
+    err_a = _mismatch(candidate_a)
+    err_b = _mismatch(candidate_b)
+    refined = candidate_a if err_a <= err_b else candidate_b
+    return refined, float(cc)
