@@ -112,6 +112,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="1/0",
         help="Layer/datatype selector for CD metrology as L or L/D.",
     )
+    run_parser.add_argument(
+        "--edge-strength-quantile",
+        type=float,
+        default=0.70,
+        help="Quantile in (0,1) for keeping stronger microscope edges.",
+    )
+    run_parser.add_argument(
+        "--edge-min-component-area-px",
+        type=int,
+        default=40,
+        help="Minimum connected edge component area in pixels.",
+    )
 
     rasterize_parser = subparsers.add_parser(
         "gds-rasterize",
@@ -320,6 +332,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-open",
         action="store_true",
         help="Do not attempt to open the report in a browser.",
+    )
+    qc_parser.add_argument(
+        "--edge-strength-quantile",
+        type=float,
+        default=0.70,
+        help="Quantile in (0,1) for keeping stronger microscope edges.",
+    )
+    qc_parser.add_argument(
+        "--edge-min-component-area-px",
+        type=int,
+        default=40,
+        help="Minimum connected edge component area in pixels.",
     )
 
     printed_parser = subparsers.add_parser(
@@ -687,14 +711,27 @@ def main(argv: list[str] | None = None) -> int:
         image_raw = load_microscope_image(args.image)
         image_base = _apply_pre_crop_bottom(image_raw, args.pre_crop_bottom_frac)
         image = image_base
+        image_overlay = image_base
         preprocess_meta: dict[str, float] = {}
         if args.auto_correct_image:
             corr = auto_correct_microscope_image(image)
             image = corr.image
             preprocess_meta = corr.metadata
+            # For visual overlay quality, prefer contrast normalization without
+            # flat-field subtraction to avoid low-frequency shading artifacts.
+            overlay_corr = auto_correct_microscope_image(
+                image_base,
+                enable_flat_field=False,
+                enable_clahe=True,
+                denoise_ksize=3,
+            )
+            image_overlay = overlay_corr.image
         preproc_path = out_dir / "image_preprocessed.png"
         if not cv2.imwrite(str(preproc_path), image):
             raise ValueError(f"Failed to write preprocessed image debug file: {preproc_path}")
+        overlay_preproc_path = out_dir / "image_overlay_preprocessed.png"
+        if not cv2.imwrite(str(overlay_preproc_path), image_overlay):
+            raise ValueError(f"Failed to write overlay-preprocessed image debug file: {overlay_preproc_path}")
         if preprocess_meta:
             (out_dir / "image_preprocess_metadata.json").write_text(
                 json.dumps(preprocess_meta, indent=2),
@@ -857,7 +894,7 @@ def main(argv: list[str] | None = None) -> int:
             pixel_size_um,
             cfg_pixel_size_um,
         )
-        warped = warp_image_to_gds(image_base, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
+        warped = warp_image_to_gds(image_overlay, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
         _render_warped_fiducials_debug(
             warped_image=warped.warped_image,
             image_points_px=matched_image_px,
@@ -874,7 +911,7 @@ def main(argv: list[str] | None = None) -> int:
             margin_um=1.0,
         )
         warped_full = warp_image_to_gds(
-            image_base,
+            image_overlay,
             fit.transform_px_to_um,
             bbox_um=bbox_full_um,
             pixel_size_um=pixel_size_um,
@@ -889,7 +926,7 @@ def main(argv: list[str] | None = None) -> int:
             out_path=out_dir / "warped_fiducials_debug_full.png",
         )
         _render_image_fiducials_debug(
-            image=image_base,
+            image=image_overlay,
             image_points_px=matched_image_px,
             gds_points_um=matched.gds_um,
             transform_px_to_um=fit.transform_px_to_um,
@@ -973,7 +1010,11 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Failed to write full warped image: {warped_full_path}")
         edges_mask_path = out_dir / "warped_edges.png"
         edges_overlay_path = out_dir / "gds_edges_overlay.png"
-        warped_edges = detect_microscope_edges(warped_full.warped_image)
+        warped_edges = detect_microscope_edges(
+            warped_full.warped_image,
+            edge_strength_quantile=args.edge_strength_quantile,
+            min_component_area_px=args.edge_min_component_area_px,
+        )
         if not cv2.imwrite(str(edges_mask_path), warped_edges):
             raise ValueError(f"Failed to write warped edge mask: {edges_mask_path}")
         edges_overlay = overlay_gds_and_edges_on_warped(
@@ -998,11 +1039,13 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Step 3/6: generate QC report")
         qc_report = out_dir / "qc_report.html"
         generate_qc_report(
-            image_path=preproc_path,
+            image_path=overlay_preproc_path,
             gds_path=args.gds,
             transform_path=transform_full_path,
             out_html=qc_report,
             warped_image_path=warped_full_path,
+            edge_strength_quantile=args.edge_strength_quantile,
+            edge_min_component_area_px=args.edge_min_component_area_px,
             open_browser=False,
         )
 
@@ -1163,11 +1206,19 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Registering image to GDS using fiducials")
         image_base = load_microscope_image(args.image)
         image = image_base
+        image_overlay = image_base
         preprocess_meta: dict[str, float] = {}
         if args.auto_correct_image:
             corr = auto_correct_microscope_image(image)
             image = corr.image
             preprocess_meta = corr.metadata
+            overlay_corr = auto_correct_microscope_image(
+                image_base,
+                enable_flat_field=False,
+                enable_clahe=True,
+                denoise_ksize=3,
+            )
+            image_overlay = overlay_corr.image
         px_table = load_fiducials_csv(args.fiducials_px)
         gds_table = load_fiducials_csv(args.fiducials_gds)
         if args.gds is not None:
@@ -1251,7 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             logger.info("ECC correlation coefficient: %.6f", ecc_cc if np.isfinite(ecc_cc) else float("nan"))
 
-        warped = warp_image_to_gds(image_base, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
+        warped = warp_image_to_gds(image_overlay, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um)
 
         out_dir = args.out_dir
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1335,6 +1386,9 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(preprocess_meta, indent=2),
                 encoding="utf-8",
             )
+            overlay_preproc_path = out_dir / "image_overlay_preprocessed.png"
+            if not cv2.imwrite(str(overlay_preproc_path), image_overlay):
+                raise ValueError(f"Failed to write overlay-preprocessed image: {overlay_preproc_path}")
 
         if not cv2.imwrite(str(warped_path), warped.warped_image):
             raise ValueError(f"Failed to write warped image: {warped_path}")
@@ -1365,6 +1419,8 @@ def main(argv: list[str] | None = None) -> int:
             out_html=args.out,
             cell_name=args.cell_name,
             layers=layers,
+            edge_strength_quantile=args.edge_strength_quantile,
+            edge_min_component_area_px=args.edge_min_component_area_px,
             open_browser=not args.no_open,
         )
         print(f"Wrote QC report: {report_path}")

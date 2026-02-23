@@ -120,6 +120,10 @@ uv run python -m optgdsmet measure-cd \
 - Registration model control:
   - `--registration-model affine|similarity|auto`
   - `auto` selects a model deterministically from correspondence quality.
+- Edge-vs-GDS overlay filtering:
+  - `--edge-strength-quantile 0.70`
+  - `--edge-min-component-area-px 40`
+  - Produces `warped_edges.png` and `gds_edges_overlay.png`.
 - Local bias map in compare:
   - `gds-compare --local-bias-tile-um 20.0` outputs `local_bias_map.csv` and `local_bias_map.png`.
 

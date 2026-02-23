@@ -87,7 +87,11 @@ def overlay_gds_on_warped(
     return overlay
 
 
-def detect_microscope_edges(warped_image: np.ndarray) -> np.ndarray:
+def detect_microscope_edges(
+    warped_image: np.ndarray,
+    edge_strength_quantile: float = 0.70,
+    min_component_area_px: int = 40,
+) -> np.ndarray:
     """Detect microscope edges in warped GDS frame using adaptive Canny thresholds."""
     gray = warped_image
     if gray.ndim == 3 and gray.shape[2] in {3, 4}:
@@ -106,7 +110,30 @@ def detect_microscope_edges(warped_image: np.ndarray) -> np.ndarray:
         high = 1.0
     low = 0.45 * high
     edges = cv2.Canny(blurred, threshold1=low, threshold2=high, L2gradient=True)
-    return edges
+
+    if not (0.0 < edge_strength_quantile < 1.0):
+        raise ValueError("edge_strength_quantile must be in (0, 1)")
+    if min_component_area_px < 1:
+        raise ValueError("min_component_area_px must be >= 1")
+
+    # Keep only stronger edge responses to suppress texture-like noise.
+    edge_mag = mag[edges > 0]
+    if edge_mag.size > 0:
+        strong_thresh = float(np.quantile(edge_mag, edge_strength_quantile))
+        yy, xx = np.where(edges > 0)
+        keep = mag[yy, xx] >= strong_thresh
+        filtered = np.zeros_like(edges)
+        filtered[yy[keep], xx[keep]] = 255
+        edges = filtered
+
+    # Remove tiny fragments that are typically noise.
+    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats((edges > 0).astype(np.uint8), connectivity=8)
+    out = np.zeros_like(edges)
+    for i in range(1, n_labels):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area >= min_component_area_px:
+            out[labels == i] = 255
+    return out
 
 
 def overlay_gds_and_edges_on_warped(
@@ -257,6 +284,8 @@ def generate_qc_report(
     cell_name: str | None = None,
     layers: list[int] | None = None,
     warped_image_path: str | Path | None = None,
+    edge_strength_quantile: float = 0.70,
+    edge_min_component_area_px: int = 40,
     open_browser: bool = True,
 ) -> Path:
     """Generate HTML QC report with four panels and residual summary."""
@@ -306,7 +335,11 @@ def generate_qc_report(
         bbox_um=meta.bbox_um,
         pixel_size_um=meta.pixel_size_um,
     )
-    edges = detect_microscope_edges(warped_image)
+    edges = detect_microscope_edges(
+        warped_image,
+        edge_strength_quantile=edge_strength_quantile,
+        min_component_area_px=edge_min_component_area_px,
+    )
     edge_overlay = overlay_gds_and_edges_on_warped(
         warped_image,
         polygons_um=polygons_um,
