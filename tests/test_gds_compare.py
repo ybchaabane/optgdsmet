@@ -52,5 +52,18 @@ def test_gds_compare_recovers_buffer_bias_within_step(tmp_path: Path) -> None:
 
     assert abs(result.best_fit_bias_um - true_bias) <= step + 1e-9
     assert (out_dir / "metrics.csv").exists()
+    assert (out_dir / "metrics.csv.meta.json").exists()
+    assert (out_dir / "compare_metrics.csv").exists()
+    assert (out_dir / "compare_metrics.csv.meta.json").exists()
+    assert (out_dir / "bias_sweep.csv").exists()
+    assert (out_dir / "bias_sweep.csv.meta.json").exists()
+    assert (out_dir / "corner_tip_metrics.csv").exists()
+    assert (out_dir / "corner_tip_metrics.csv.meta.json").exists()
+    assert (out_dir / "corner_tip_debug.png").exists()
+    assert (out_dir / "defect_report.csv").exists()
+    assert (out_dir / "defect_report.csv.meta.json").exists()
+    assert (out_dir / "defect_debug.png").exists()
     assert (out_dir / "xor_result.gds").exists()
     assert (out_dir / "xor_vs_bias.png").exists()
+    assert 0.0 <= result.iou <= 1.0
+    assert 0.0 <= result.dice <= 1.0

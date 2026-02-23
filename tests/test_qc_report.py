@@ -39,6 +39,20 @@ def test_generate_qc_report_writes_html_and_assets(tmp_path: Path) -> None:
         "id,residual_norm_um,inlier\n0,0.10,1\n1,0.20,1\n",
         encoding="utf-8",
     )
+    residual_quiver = out_dir / "residuals_quiver.png"
+    assert cv2.imwrite(str(residual_quiver), np.full((40, 60, 3), 120, dtype=np.uint8))
+    confidence_path = out_dir / "measurement_confidence_summary.csv"
+    confidence_path.write_text(
+        "metric,value\n"
+        "confidence_threshold,0.450000\n"
+        "feature_total,5\n"
+        "feature_kept,4\n"
+        "gap_total,2\n"
+        "gap_kept,1\n"
+        "feature_confidence_mean,0.620000\n"
+        "gap_confidence_mean,0.510000\n",
+        encoding="utf-8",
+    )
 
     out_html = out_dir / "qc_report.html"
     generated = generate_qc_report(
@@ -56,6 +70,11 @@ def test_generate_qc_report_writes_html_and_assets(tmp_path: Path) -> None:
     assert "Warped Image (GDS Frame)" in html
     assert "GDS Overlay on Warped Image" in html
     assert "Microscope Edges + GDS" in html
+    assert "Residual Quiver" in html
+    assert "Measurement Confidence" in html
+    assert "How To Interpret Outputs" in html
+    assert "Data Graphs" in html
+    assert "Residual Distribution" in html
 
     assets_dir = out_dir / "qc_report_assets"
     assert (assets_dir / "original.png").exists()
@@ -63,6 +82,8 @@ def test_generate_qc_report_writes_html_and_assets(tmp_path: Path) -> None:
     assert (assets_dir / "warped_to_gds.png").exists()
     assert (assets_dir / "gds_overlay.png").exists()
     assert (assets_dir / "gds_edges_overlay.png").exists()
+    assert (assets_dir / "residuals_quiver.png").exists()
+    assert (assets_dir / "residual_hist.png").exists()
 
 
 def test_detect_microscope_edges_finds_simple_boundary() -> None:

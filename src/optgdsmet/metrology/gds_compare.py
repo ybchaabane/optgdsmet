@@ -6,13 +6,15 @@ import csv
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import gdstk
 import matplotlib.pyplot as plt
 import numpy as np
-from shapely.geometry import MultiPolygon, Polygon, box
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 from shapely.ops import unary_union
 
 from optgdsmet.gds.layout import read_gds_polygons
+from optgdsmet.io.metadata import write_metrics_metadata
 
 
 @dataclass(frozen=True)
@@ -21,10 +23,21 @@ class GdsCompareResult:
 
     xor_area_um2: float
     xor_area_fraction: float
+    intersection_area_um2: float
+    union_area_um2: float
+    iou: float
+    dice: float
     best_fit_bias_um: float
     best_fit_xor_area_um2: float
     sweep_bias_um: np.ndarray
     sweep_xor_area_um2: np.ndarray
+    metrics_csv: Path
+    compare_metrics_csv: Path
+    bias_sweep_csv: Path
+    corner_tip_metrics_csv: Path | None
+    corner_tip_debug_plot: Path | None
+    defect_report_csv: Path | None
+    defect_debug_plot: Path | None
     local_bias_csv: Path | None
     local_bias_plot: Path | None
 
@@ -89,6 +102,246 @@ def _buffer_geometry(geom: Polygon | MultiPolygon, bias_um: float) -> Polygon | 
     return unary_union(polys) if polys else Polygon()
 
 
+def _iter_polygon_coords(geom: Polygon | MultiPolygon) -> list[np.ndarray]:
+    if geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [np.asarray(geom.exterior.coords[:-1], dtype=np.float64)]
+    if isinstance(geom, MultiPolygon):
+        return [np.asarray(poly.exterior.coords[:-1], dtype=np.float64) for poly in geom.geoms if not poly.is_empty]
+    return []
+
+
+def _iter_polygons(geom: Polygon | MultiPolygon) -> list[Polygon]:
+    if geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom]
+    if isinstance(geom, MultiPolygon):
+        return [poly for poly in geom.geoms if not poly.is_empty]
+    return []
+
+
+def _iter_points_from_geometry(geom: Polygon | MultiPolygon | LineString) -> np.ndarray:
+    """Collect representative XY points from a shapely geometry for projections."""
+    if geom.is_empty:
+        return np.zeros((0, 2), dtype=np.float64)
+    if isinstance(geom, Polygon):
+        return np.asarray(geom.exterior.coords[:-1], dtype=np.float64)
+    if isinstance(geom, MultiPolygon):
+        pts = [np.asarray(poly.exterior.coords[:-1], dtype=np.float64) for poly in geom.geoms if not poly.is_empty]
+        return np.vstack(pts) if pts else np.zeros((0, 2), dtype=np.float64)
+    if isinstance(geom, LineString):
+        return np.asarray(geom.coords, dtype=np.float64)
+    if hasattr(geom, "geoms"):
+        pts = [_iter_points_from_geometry(part) for part in geom.geoms]
+        pts = [p for p in pts if p.size > 0]
+        return np.vstack(pts) if pts else np.zeros((0, 2), dtype=np.float64)
+    return np.zeros((0, 2), dtype=np.float64)
+
+
+def _compute_corner_tip_metrics(
+    geom_design: Polygon | MultiPolygon,
+    geom_printed: Polygon | MultiPolygon,
+) -> tuple[list[tuple[float, float, float]], list[tuple[int, float]], dict[str, float]]:
+    """Compute corner retreat and line-end shortening proxies."""
+    corner_rows: list[tuple[float, float, float]] = []
+    line_end_rows: list[tuple[int, float]] = []
+    printed_boundary = geom_printed.boundary
+
+    design_polys = _iter_polygon_coords(geom_design)
+    for poly_idx, poly in enumerate(design_polys):
+        if poly.shape[0] < 4:
+            continue
+
+        # Corner retreat proxy at near-right-angle corners.
+        n = poly.shape[0]
+        for i in range(n):
+            p_prev = poly[(i - 1) % n]
+            p_cur = poly[i]
+            p_next = poly[(i + 1) % n]
+            v1 = p_prev - p_cur
+            v2 = p_next - p_cur
+            n1 = float(np.linalg.norm(v1))
+            n2 = float(np.linalg.norm(v2))
+            if n1 < 1e-9 or n2 < 1e-9:
+                continue
+            cosang = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
+            angle = float(np.degrees(np.arccos(cosang)))
+            if angle < 45.0 or angle > 135.0:
+                continue
+            point = Point(float(p_cur[0]), float(p_cur[1]))
+            dist = float(printed_boundary.distance(point))
+            # Positive means corner is outside printed geometry (retreated/rounded-in).
+            signed_retreat = dist if not geom_printed.covers(point) else -dist
+            corner_rows.append((float(p_cur[0]), float(p_cur[1]), signed_retreat))
+
+        # Line-end shortening proxy for rectangle-like features.
+        rect = cv2.minAreaRect(poly.astype(np.float32))
+        center = np.asarray(rect[0], dtype=np.float64)
+        w, h = float(rect[1][0]), float(rect[1][1])
+        if w <= 0 or h <= 0:
+            continue
+        length = max(w, h)
+        width = min(w, h)
+        if length < max(1.0, 1.5 * width):
+            continue
+        box_pts = cv2.boxPoints(rect).astype(np.float64)
+        edges = [box_pts[(i + 1) % 4] - box_pts[i] for i in range(4)]
+        lengths = [float(np.linalg.norm(e)) for e in edges]
+        axis_i = int(np.argmax(lengths))
+        tangent = edges[axis_i] / (lengths[axis_i] + 1e-12)
+        p0 = center - 0.5 * length * tangent
+        p1 = center + 0.5 * length * tangent
+        probe_strip = LineString([(float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1]))]).buffer(
+            max(0.2, 0.7 * width), cap_style=2, join_style=2
+        )
+        overlap = geom_printed.intersection(probe_strip)
+        pts = _iter_points_from_geometry(overlap)
+        if pts.shape[0] < 2:
+            continue
+        t = (pts - center[None, :]) @ tangent
+        measured_length = float(np.max(t) - np.min(t))
+        shortening = max(0.0, float(length - measured_length))
+        line_end_rows.append((poly_idx, shortening))
+
+    corner_vals = np.asarray([row[2] for row in corner_rows], dtype=np.float64)
+    corner_pos = corner_vals[corner_vals > 0.0]
+    shorten_vals = np.asarray([row[1] for row in line_end_rows], dtype=np.float64)
+
+    summary = {
+        "corner_rounding_proxy_mean_um": float(np.mean(corner_pos)) if corner_pos.size > 0 else 0.0,
+        "corner_retreat_p95_um": float(np.quantile(corner_pos, 0.95)) if corner_pos.size > 0 else 0.0,
+        "line_end_shortening_mean_um": float(np.mean(shorten_vals)) if shorten_vals.size > 0 else 0.0,
+        "line_end_shortening_p95_um": float(np.quantile(shorten_vals, 0.95)) if shorten_vals.size > 0 else 0.0,
+        "num_corner_samples": float(corner_rows.__len__()),
+        "num_line_end_samples": float(line_end_rows.__len__()),
+    }
+    return corner_rows, line_end_rows, summary
+
+
+def _write_corner_tip_outputs(
+    out_dir: Path,
+    geom_design: Polygon | MultiPolygon,
+    geom_printed: Polygon | MultiPolygon,
+) -> tuple[Path | None, Path | None]:
+    if geom_design.is_empty or geom_printed.is_empty:
+        return None, None
+    corner_rows, line_end_rows, summary = _compute_corner_tip_metrics(geom_design, geom_printed)
+
+    csv_path = out_dir / "corner_tip_metrics.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["section", "id", "x_um", "y_um", "value_um", "note"])
+        for key in (
+            "corner_rounding_proxy_mean_um",
+            "corner_retreat_p95_um",
+            "line_end_shortening_mean_um",
+            "line_end_shortening_p95_um",
+        ):
+            writer.writerow(["summary", key, "", "", f"{summary[key]:.10f}", ""])
+        writer.writerow(["summary", "num_corner_samples", "", "", f"{summary['num_corner_samples']:.0f}", ""])
+        writer.writerow(["summary", "num_line_end_samples", "", "", f"{summary['num_line_end_samples']:.0f}", ""])
+        for i, (x_um, y_um, retreat_um) in enumerate(corner_rows):
+            writer.writerow(["corner", f"corner_{i}", f"{x_um:.6f}", f"{y_um:.6f}", f"{retreat_um:.10f}", "signed_retreat"])
+        for i, (poly_idx, shortening_um) in enumerate(line_end_rows):
+            writer.writerow(["line_end", f"line_end_{i}", "", "", f"{shortening_um:.10f}", f"feature_index={poly_idx}"])
+    write_metrics_metadata(csv_path, metric_scope="per_feature")
+
+    plot_path = out_dir / "corner_tip_debug.png"
+    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(12, 5))
+
+    for poly in _iter_polygon_coords(geom_design):
+        ax0.plot(poly[:, 0], poly[:, 1], color="gold", linewidth=1.0, alpha=0.9)
+    for poly in _iter_polygon_coords(geom_printed):
+        ax0.plot(poly[:, 0], poly[:, 1], color="cyan", linewidth=0.8, alpha=0.55)
+    if corner_rows:
+        pts = np.asarray([[r[0], r[1]] for r in corner_rows], dtype=np.float64)
+        vals = np.asarray([r[2] for r in corner_rows], dtype=np.float64)
+        vlim = max(0.2, float(np.quantile(np.abs(vals), 0.95)))
+        sc = ax0.scatter(pts[:, 0], pts[:, 1], c=vals, cmap="coolwarm", vmin=-vlim, vmax=vlim, s=16)
+        cbar = fig.colorbar(sc, ax=ax0)
+        cbar.set_label("Corner signed retreat (um)")
+    ax0.set_title("Design/Printed + Corner Retreat")
+    ax0.set_aspect("equal")
+    ax0.grid(True, alpha=0.2)
+
+    if line_end_rows:
+        xx = np.arange(len(line_end_rows))
+        yy = np.asarray([row[1] for row in line_end_rows], dtype=np.float64)
+        ax1.bar(xx, yy, color="tab:orange")
+        ax1.set_xlabel("Sample index")
+        ax1.set_ylabel("Shortening (um)")
+    ax1.set_title("Line-End Shortening Proxy")
+    ax1.grid(True, alpha=0.25)
+
+    fig.tight_layout()
+    fig.savefig(plot_path, dpi=150)
+    plt.close(fig)
+    return csv_path, plot_path
+
+
+def _write_defect_outputs(
+    out_dir: Path,
+    geom_design: Polygon | MultiPolygon,
+    geom_printed: Polygon | MultiPolygon,
+) -> tuple[Path | None, Path | None]:
+    if geom_design.is_empty and geom_printed.is_empty:
+        return None, None
+
+    opens_geom = geom_design.difference(geom_printed)
+    bridges_geom = geom_printed.difference(geom_design)
+
+    open_polys = _iter_polygons(opens_geom)
+    bridge_polys = _iter_polygons(bridges_geom)
+
+    csv_path = out_dir / "defect_report.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["defect_id", "defect_type", "area_um2", "centroid_x_um", "centroid_y_um", "bbox_xmin_um", "bbox_ymin_um", "bbox_xmax_um", "bbox_ymax_um"])
+        idx = 0
+        for defect_type, polys in (("open", open_polys), ("bridge", bridge_polys)):
+            for poly in polys:
+                area = float(poly.area)
+                if area <= 0:
+                    continue
+                c = poly.centroid
+                minx, miny, maxx, maxy = poly.bounds
+                writer.writerow(
+                    [
+                        f"{defect_type}_{idx}",
+                        defect_type,
+                        f"{area:.10f}",
+                        f"{float(c.x):.6f}",
+                        f"{float(c.y):.6f}",
+                        f"{float(minx):.6f}",
+                        f"{float(miny):.6f}",
+                        f"{float(maxx):.6f}",
+                        f"{float(maxy):.6f}",
+                    ]
+                )
+                idx += 1
+    write_metrics_metadata(csv_path, metric_scope="per_feature")
+
+    plot_path = out_dir / "defect_debug.png"
+    fig, ax = plt.subplots(figsize=(7, 6))
+    for poly in _iter_polygon_coords(geom_design):
+        ax.plot(poly[:, 0], poly[:, 1], color="gold", linewidth=0.9, alpha=0.9)
+    for poly in _iter_polygon_coords(geom_printed):
+        ax.plot(poly[:, 0], poly[:, 1], color="cyan", linewidth=0.8, alpha=0.6)
+    for poly in _iter_polygon_coords(opens_geom):
+        ax.fill(poly[:, 0], poly[:, 1], color="red", alpha=0.30)
+    for poly in _iter_polygon_coords(bridges_geom):
+        ax.fill(poly[:, 0], poly[:, 1], color="lime", alpha=0.25)
+    ax.set_title("Defect Overlay (red=open, green=bridge)")
+    ax.set_aspect("equal")
+    ax.grid(True, alpha=0.2)
+    fig.tight_layout()
+    fig.savefig(plot_path, dpi=150)
+    plt.close(fig)
+    return csv_path, plot_path
+
+
 def compare_gds_files(
     gds_a: str | Path,
     gds_b: str | Path,
@@ -114,11 +367,15 @@ def compare_gds_files(
     geom_b = _polygons_to_shapely(polys_b)
 
     xor_geom = geom_a.symmetric_difference(geom_b)
+    intersection_geom = geom_a.intersection(geom_b)
     union_geom = geom_a.union(geom_b)
 
     xor_area = _geometry_area(xor_geom)
+    intersection_area = _geometry_area(intersection_geom)
     union_area = _geometry_area(union_geom)
     xor_fraction = _safe_fraction(xor_area, union_area)
+    iou = _safe_fraction(intersection_area, union_area)
+    dice = _safe_fraction(2.0 * intersection_area, _geometry_area(geom_a) + _geometry_area(geom_b))
 
     sweep_bias = _sweep_biases(bias_min_um, bias_max_um, bias_step_um)
     sweep_xor_area = np.zeros_like(sweep_bias)
@@ -138,11 +395,38 @@ def compare_gds_files(
         writer.writerow(["metric", "value", "unit"])
         writer.writerow(["xor_area", f"{xor_area:.10f}", "um^2"])
         writer.writerow(["xor_area_fraction", f"{xor_fraction:.10f}", ""])
+        writer.writerow(["intersection_area", f"{intersection_area:.10f}", "um^2"])
+        writer.writerow(["union_area", f"{union_area:.10f}", "um^2"])
+        writer.writerow(["iou", f"{iou:.10f}", ""])
+        writer.writerow(["dice", f"{dice:.10f}", ""])
         writer.writerow(["best_fit_bias", f"{best_bias:.10f}", "um"])
         writer.writerow(["best_fit_xor_area", f"{best_xor_area:.10f}", "um^2"])
         writer.writerow(["bias_sweep_min", f"{bias_min_um:.10f}", "um"])
         writer.writerow(["bias_sweep_max", f"{bias_max_um:.10f}", "um"])
         writer.writerow(["bias_sweep_step", f"{bias_step_um:.10f}", "um"])
+    write_metrics_metadata(metrics_csv, metric_scope="global")
+
+    compare_metrics_csv = out_path / "compare_metrics.csv"
+    with compare_metrics_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["metric", "value", "unit"])
+        writer.writerow(["xor_area", f"{xor_area:.10f}", "um^2"])
+        writer.writerow(["xor_area_fraction", f"{xor_fraction:.10f}", ""])
+        writer.writerow(["intersection_area", f"{intersection_area:.10f}", "um^2"])
+        writer.writerow(["union_area", f"{union_area:.10f}", "um^2"])
+        writer.writerow(["iou", f"{iou:.10f}", ""])
+        writer.writerow(["dice", f"{dice:.10f}", ""])
+        writer.writerow(["best_fit_bias", f"{best_bias:.10f}", "um"])
+        writer.writerow(["best_fit_xor_area", f"{best_xor_area:.10f}", "um^2"])
+    write_metrics_metadata(compare_metrics_csv, metric_scope="global")
+
+    bias_sweep_csv = out_path / "bias_sweep.csv"
+    with bias_sweep_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["bias_um", "xor_area_um2"])
+        for bias, xor_val in zip(sweep_bias, sweep_xor_area, strict=True):
+            writer.writerow([f"{float(bias):.10f}", f"{float(xor_val):.10f}"])
+    write_metrics_metadata(bias_sweep_csv, metric_scope="global")
 
     xor_polys = gdstk.boolean(polys_a, polys_b, "xor", layer=int(xor_layer), datatype=0)
     xor_gds = out_path / "xor_result.gds"
@@ -167,6 +451,8 @@ def compare_gds_files(
 
     local_csv: Path | None = None
     local_plot: Path | None = None
+    corner_tip_csv, corner_tip_plot = _write_corner_tip_outputs(out_path, geom_design=geom_a, geom_printed=geom_b)
+    defect_csv, defect_plot = _write_defect_outputs(out_path, geom_design=geom_a, geom_printed=geom_b)
     if local_bias_tile_um is not None and local_bias_tile_um > 0:
         minx, miny, maxx, maxy = union_geom.bounds
         tx = float(local_bias_tile_um)
@@ -207,6 +493,7 @@ def compare_gds_files(
             writer.writerow(["x_center_um", "y_center_um", "best_bias_um", "best_xor_area_um2", "tile_x0_um", "tile_y0_um"])
             for row in rows:
                 writer.writerow([f"{row[0]:.6f}", f"{row[1]:.6f}", f"{row[2]:.6f}", f"{row[3]:.6f}", f"{row[4]:.6f}", f"{row[5]:.6f}"])
+        write_metrics_metadata(local_csv, metric_scope="per_tile")
 
         local_plot = out_path / "local_bias_map.png"
         fig2, ax2 = plt.subplots(figsize=(6, 5))
@@ -231,10 +518,21 @@ def compare_gds_files(
     return GdsCompareResult(
         xor_area_um2=float(xor_area),
         xor_area_fraction=float(xor_fraction),
+        intersection_area_um2=float(intersection_area),
+        union_area_um2=float(union_area),
+        iou=float(iou),
+        dice=float(dice),
         best_fit_bias_um=best_bias,
         best_fit_xor_area_um2=best_xor_area,
         sweep_bias_um=sweep_bias,
         sweep_xor_area_um2=sweep_xor_area,
+        metrics_csv=metrics_csv,
+        compare_metrics_csv=compare_metrics_csv,
+        bias_sweep_csv=bias_sweep_csv,
+        corner_tip_metrics_csv=corner_tip_csv,
+        corner_tip_debug_plot=corner_tip_plot,
+        defect_report_csv=defect_csv,
+        defect_debug_plot=defect_plot,
         local_bias_csv=local_csv,
         local_bias_plot=local_plot,
     )

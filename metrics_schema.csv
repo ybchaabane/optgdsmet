@@ -1,0 +1,22 @@
+metric_id,group,scope,unit,sign_convention,source_file,description
+residual_norm_um,registration,per_fiducial,um,nonnegative,residuals.csv,Fiducial registration residual magnitude.
+rms_um,registration,global,um,nonnegative,transform.json,Root-mean-square fiducial residual.
+edge_bias_um,edge,per_edge,um,positive_outside_design_negative_inside,edge_distance_signed_um.npy,Signed edge distance in warped GDS frame.
+signed_mean,edge,global,um,positive_outside_design_negative_inside,edge_distance_stats.csv,Mean signed edge bias.
+mean_abs,edge,global,um,nonnegative,edge_distance_stats.csv,Mean absolute edge bias.
+p95_abs,edge,global,um,nonnegative,edge_distance_stats.csv,95th percentile absolute edge bias.
+width_bias_um,cd,per_feature,um,positive_wider_than_design,cd_feature_metrics.csv,Measured width minus design width.
+gap_bias_um,gap,per_feature,um,positive_larger_gap_than_design,gap_feature_metrics.csv,Measured gap minus design gap.
+xor_area,overlap,global,um^2,nonnegative,compare/compare_metrics.csv,Symmetric-difference area between design and printed geometries.
+xor_area_fraction,overlap,global,ratio,nonnegative,compare/compare_metrics.csv,XOR area divided by union area.
+iou,overlap,global,ratio,higher_is_better,compare/compare_metrics.csv,Intersection over union.
+dice,overlap,global,ratio,higher_is_better,compare/compare_metrics.csv,Dice overlap score.
+best_fit_bias,overlap,global,um,positive_bias_expands_design,compare/compare_metrics.csv,Global bias minimizing XOR area.
+corner_rounding_proxy_mean_um,corner_tip,global,um,nonnegative,compare/corner_tip_metrics.csv,Mean positive corner retreat proxy.
+line_end_shortening_mean_um,corner_tip,global,um,nonnegative,compare/corner_tip_metrics.csv,Mean line-end shortening proxy.
+defect_open_area_um2,defects,per_feature,um^2,nonnegative,compare/defect_report.csv,Area of missing-design regions (open defects).
+defect_bridge_area_um2,defects,per_feature,um^2,nonnegative,compare/defect_report.csv,Area of extra-material regions (bridge defects).
+local_cd_bias_um,local_maps,per_tile,um,positive_wider_than_design,local_cd_bias_map.csv,Tile-averaged CD bias.
+local_gap_bias_um,local_maps,per_tile,um,positive_larger_gap_than_design,local_gap_bias_map.csv,Tile-averaged gap bias.
+local_edge_bias_um,local_maps,per_tile,um,positive_outside_design_negative_inside,local_edge_bias_map.csv,Tile-averaged signed edge bias.
+confidence_score,quality,per_measurement,ratio,higher_is_better,cd_metrics.csv,Confidence score used for filtering.

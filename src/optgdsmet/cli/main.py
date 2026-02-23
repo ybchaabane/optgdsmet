@@ -6,12 +6,14 @@ import argparse
 import csv
 import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 
+from optgdsmet import __version__ as PIPELINE_VERSION
 from optgdsmet.config import FiducialSpec, load_config
 from optgdsmet.gds.fiducials import infer_corner_fiducials_from_gds_mask
 from optgdsmet.gds.layout import read_gds_polygons
@@ -22,8 +24,15 @@ from optgdsmet.gds.rasterize import (
     rasterize_polygons_cached,
 )
 from optgdsmet.io.files import ensure_parent
+from optgdsmet.io.metadata import write_metrics_metadata
 from optgdsmet.metrology.edge_cd import run_measure_cd_cli
+from optgdsmet.metrology.edge_distance import (
+    compute_signed_edge_distance_um,
+    render_edge_distance_map,
+    write_edge_distance_stats_csv,
+)
 from optgdsmet.metrology.gds_compare import compare_gds_files
+from optgdsmet.metrology.local_maps import write_local_map_from_points, write_local_map_from_raster
 from optgdsmet.metrology.printed import extract_printed_gds_from_warped
 from optgdsmet.registration.alignment import (
     compute_bbox_from_gds_points,
@@ -134,6 +143,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=40,
         help="Minimum connected edge component area in pixels.",
+    )
+    run_parser.add_argument(
+        "--edge-distance-map-clip-um",
+        type=float,
+        default=0.5,
+        help="Absolute clip range in microns for edge-distance heatmap rendering.",
+    )
+    run_parser.add_argument(
+        "--local-map-tile-um",
+        type=float,
+        default=None,
+        help="Tile size in microns for local CD/gap/edge bias maps (config fallback if omitted).",
+    )
+    run_parser.add_argument(
+        "--measurement-confidence-threshold",
+        type=float,
+        default=None,
+        help="Confidence threshold in [0,1] for filtering CD/gap measurements (config fallback if omitted).",
     )
 
     rasterize_parser = subparsers.add_parser(
@@ -716,6 +743,18 @@ def _polygon_signed_area(points: np.ndarray) -> float:
     return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
 
+def _write_run_metrics_manifest(out_dir: Path, entries: list[dict[str, str]]) -> Path:
+    path = out_dir / "metrics_metadata.json"
+    payload = {
+        "schema_version": "1.0.0",
+        "pipeline_version": PIPELINE_VERSION,
+        "generated_utc": datetime.now(UTC).isoformat(),
+        "entries": entries,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     """Execute CLI and return process status code."""
     parser = build_parser()
@@ -1147,6 +1186,7 @@ def main(argv: list[str] | None = None) -> int:
                         int(fit.inlier_mask[i]),
                     ]
                 )
+        write_metrics_metadata(residuals_path, metric_scope="per_feature")
 
         if not cv2.imwrite(str(warped_path), warped.warped_image):
             raise ValueError(f"Failed to write warped image: {warped_path}")
@@ -1154,6 +1194,9 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Failed to write full warped image: {warped_full_path}")
         edges_mask_path = out_dir / "warped_edges.png"
         edges_overlay_path = out_dir / "gds_edges_overlay.png"
+        edge_distance_stats_path = out_dir / "edge_distance_stats.csv"
+        edge_distance_map_path = out_dir / "edge_distance_map.png"
+        edge_distance_raster_path = out_dir / "edge_distance_signed_um.npy"
         warped_edges = detect_microscope_edges(
             warped_full.warped_image,
             edge_strength_quantile=args.edge_strength_quantile,
@@ -1170,6 +1213,42 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not cv2.imwrite(str(edges_overlay_path), edges_overlay):
             raise ValueError(f"Failed to write edges overlay image: {edges_overlay_path}")
+        design_full_raster = rasterize_polygons_cached(
+            ingested_polys,
+            pixel_size_um=pixel_size_um,
+            bbox_um=bbox_full_um,
+            cache_dir=out_dir / ".cache_raster",
+            cache_tag=f"{args.gds}:{bbox_full_um}:{pixel_size_um}:edge_distance",
+        )
+        edge_distance = compute_signed_edge_distance_um(
+            edge_mask=warped_edges,
+            design_mask=design_full_raster.mask,
+            pixel_size_um=pixel_size_um,
+        )
+        write_edge_distance_stats_csv(edge_distance_stats_path, edge_distance.summary)
+        np.save(edge_distance_raster_path, edge_distance.signed_distance_um.astype(np.float32))
+        edge_distance_map = render_edge_distance_map(
+            signed_distance_um=edge_distance.signed_distance_um,
+            edge_mask=warped_edges,
+            clip_um=args.edge_distance_map_clip_um,
+        )
+        if not cv2.imwrite(str(edge_distance_map_path), edge_distance_map):
+            raise ValueError(f"Failed to write edge-distance map: {edge_distance_map_path}")
+        local_map_tile_um = (
+            float(args.local_map_tile_um)
+            if args.local_map_tile_um is not None
+            else float(cfg.thresholds.get("local_map_tile_um", 10.0))
+        )
+        local_edge_map = write_local_map_from_raster(
+            raster_values=edge_distance.signed_distance_um,
+            valid_mask=warped_edges,
+            bbox_um=bbox_full_um,
+            tile_um=local_map_tile_um,
+            out_csv=out_dir / "local_edge_bias_map.csv",
+            out_png=out_dir / "local_edge_bias_map.png",
+            metric_name="edge_bias_um",
+            title="Local Signed Edge Bias (um)",
+        )
 
         _save_residual_quiver(
             residual_plot_path,
@@ -1227,14 +1306,109 @@ def main(argv: list[str] | None = None) -> int:
                 cd_layer = int(args.cd_layer)
                 cd_datatype = 0
 
-            run_measure_cd_cli(
+            _, cd_feature_csv, gap_feature_csv, _, cd_features, cd_gaps = run_measure_cd_cli(
                 warped_image_path=warped_path,
                 gds_path=args.gds,
                 layer=cd_layer,
                 datatype=cd_datatype,
                 out_csv_path=out_dir / "cd_metrics.csv",
                 debug_path=out_dir / "cd_debug.png",
+                out_feature_csv_path=out_dir / "cd_feature_metrics.csv",
+                out_gap_csv_path=out_dir / "gap_feature_metrics.csv",
                 transform_json_path=transform_path,
+            )
+            confidence_threshold = (
+                float(args.measurement_confidence_threshold)
+                if args.measurement_confidence_threshold is not None
+                else float(cfg.thresholds.get("measurement_confidence_threshold", 0.45))
+            )
+            confidence_threshold = float(np.clip(confidence_threshold, 0.0, 1.0))
+            excluded_measurements_csv = out_dir / "excluded_measurements.csv"
+            with excluded_measurements_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["measurement_type", "id", "confidence_score", "reason"])
+                for f in cd_features:
+                    if float(f.confidence_score) < confidence_threshold:
+                        writer.writerow(["feature", f.feature_id, f"{f.confidence_score:.6f}", "low_confidence"])
+                for g in cd_gaps:
+                    if float(g.confidence_score) < confidence_threshold:
+                        writer.writerow(["gap", g.gap_id, f"{g.confidence_score:.6f}", "low_confidence"])
+            write_metrics_metadata(excluded_measurements_csv, metric_scope="per_feature")
+
+            kept_cd_features = [f for f in cd_features if float(f.confidence_score) >= confidence_threshold]
+            kept_cd_gaps = [g for g in cd_gaps if float(g.confidence_score) >= confidence_threshold]
+            confidence_summary_csv = out_dir / "measurement_confidence_summary.csv"
+            with confidence_summary_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["metric", "value"])
+                writer.writerow(["confidence_threshold", f"{confidence_threshold:.6f}"])
+                writer.writerow(["feature_total", f"{len(cd_features)}"])
+                writer.writerow(["feature_kept", f"{len(kept_cd_features)}"])
+                writer.writerow(["feature_excluded", f"{len(cd_features) - len(kept_cd_features)}"])
+                writer.writerow(["gap_total", f"{len(cd_gaps)}"])
+                writer.writerow(["gap_kept", f"{len(kept_cd_gaps)}"])
+                writer.writerow(["gap_excluded", f"{len(cd_gaps) - len(kept_cd_gaps)}"])
+                writer.writerow(
+                    ["feature_confidence_mean", f"{(float(np.mean([f.confidence_score for f in cd_features])) if cd_features else 0.0):.6f}"]
+                )
+                writer.writerow(
+                    ["gap_confidence_mean", f"{(float(np.mean([g.confidence_score for g in cd_gaps])) if cd_gaps else 0.0):.6f}"]
+                )
+            write_metrics_metadata(confidence_summary_csv, metric_scope="global")
+            if kept_cd_features:
+                feature_points = np.asarray([f.center_um for f in kept_cd_features], dtype=np.float64)
+                feature_bias = np.asarray([f.width_bias_um for f in kept_cd_features], dtype=np.float64)
+                local_cd_map = write_local_map_from_points(
+                    points_um=feature_points,
+                    values=feature_bias,
+                    bbox_um=bbox_full_um,
+                    tile_um=local_map_tile_um,
+                    out_csv=out_dir / "local_cd_bias_map.csv",
+                    out_png=out_dir / "local_cd_bias_map.png",
+                    metric_name="cd_bias_um",
+                    title="Local CD Bias (um)",
+                )
+            else:
+                local_cd_map = None
+
+            if kept_cd_gaps and kept_cd_features:
+                center_by_id = {f.feature_id: np.asarray(f.center_um, dtype=np.float64) for f in kept_cd_features}
+                gap_points: list[np.ndarray] = []
+                gap_bias: list[float] = []
+                for gap in kept_cd_gaps:
+                    pa = center_by_id.get(gap.feature_a)
+                    pb = center_by_id.get(gap.feature_b)
+                    if pa is None or pb is None:
+                        continue
+                    gap_points.append(0.5 * (pa + pb))
+                    gap_bias.append(float(gap.gap_bias_um))
+                if gap_points:
+                    local_gap_map = write_local_map_from_points(
+                        points_um=np.asarray(gap_points, dtype=np.float64),
+                        values=np.asarray(gap_bias, dtype=np.float64),
+                        bbox_um=bbox_full_um,
+                        tile_um=local_map_tile_um,
+                        out_csv=out_dir / "local_gap_bias_map.csv",
+                        out_png=out_dir / "local_gap_bias_map.png",
+                        metric_name="gap_bias_um",
+                        title="Local Gap Bias (um)",
+                    )
+                else:
+                    local_gap_map = None
+            else:
+                local_gap_map = None
+
+            # Refresh report with confidence summary available after CD/gap step.
+            generate_qc_report(
+                image_path=overlay_preproc_path,
+                gds_path=args.gds,
+                transform_path=transform_full_path,
+                out_html=qc_report,
+                warped_image_path=warped_full_path,
+                edge_strength_quantile=args.edge_strength_quantile,
+                edge_min_component_area_px=args.edge_min_component_area_px,
+                confidence_summary_path=confidence_summary_csv,
+                open_browser=False,
             )
 
         print(f"Run complete: {out_dir}")
@@ -1248,6 +1422,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"warped_to_gds_full.png: {warped_full_path}")
         print(f"warped_edges.png: {edges_mask_path}")
         print(f"gds_edges_overlay.png: {edges_overlay_path}")
+        print(f"edge_distance_stats.csv: {edge_distance_stats_path}")
+        print(f"edge_distance_map.png: {edge_distance_map_path}")
+        print(f"edge_distance_signed_um.npy: {edge_distance_raster_path}")
+        print(f"local_edge_bias_map.csv: {local_edge_map.csv_path}")
+        print(f"local_edge_bias_map.png: {local_edge_map.png_path}")
         print(f"warped_fiducials_debug.png: {out_dir / 'warped_fiducials_debug.png'}")
         print(f"warped_fiducials_debug_full.png: {out_dir / 'warped_fiducials_debug_full.png'}")
         print(f"image_fiducials_debug.png: {out_dir / 'image_fiducials_debug.png'}")
@@ -1259,6 +1438,44 @@ def main(argv: list[str] | None = None) -> int:
             print(f"compare metrics: {compare_dir / 'metrics.csv'}")
         if args.enable_cd:
             print(f"cd_metrics.csv: {out_dir / 'cd_metrics.csv'}")
+            print(f"cd_feature_metrics.csv: {cd_feature_csv}")
+            print(f"gap_feature_metrics.csv: {gap_feature_csv}")
+            print(f"excluded_measurements.csv: {excluded_measurements_csv}")
+            print(f"measurement_confidence_summary.csv: {confidence_summary_csv}")
+            if local_cd_map is not None:
+                print(f"local_cd_bias_map.csv: {local_cd_map.csv_path}")
+                print(f"local_cd_bias_map.png: {local_cd_map.png_path}")
+            if local_gap_map is not None:
+                print(f"local_gap_bias_map.csv: {local_gap_map.csv_path}")
+                print(f"local_gap_bias_map.png: {local_gap_map.png_path}")
+        metric_entries = [
+            {"path": (out_dir / "edge_distance_stats.csv").name, "scope": "global"},
+            {"path": (out_dir / "local_edge_bias_map.csv").name, "scope": "per_tile"},
+        ]
+        if args.enable_cd:
+            metric_entries.extend(
+                [
+                    {"path": (out_dir / "cd_metrics.csv").name, "scope": "mixed_global_per_feature"},
+                    {"path": Path(cd_feature_csv).name, "scope": "per_feature"},
+                    {"path": Path(gap_feature_csv).name, "scope": "per_feature"},
+                    {"path": (out_dir / "measurement_confidence_summary.csv").name, "scope": "global"},
+                ]
+            )
+            if local_cd_map is not None:
+                metric_entries.append({"path": Path(local_cd_map.csv_path).name, "scope": "per_tile"})
+            if local_gap_map is not None:
+                metric_entries.append({"path": Path(local_gap_map.csv_path).name, "scope": "per_tile"})
+        if not args.skip_printed_gds:
+            metric_entries.extend(
+                [
+                    {"path": (compare_dir / "compare_metrics.csv").as_posix(), "scope": "global"},
+                    {"path": (compare_dir / "bias_sweep.csv").as_posix(), "scope": "global"},
+                    {"path": (compare_dir / "corner_tip_metrics.csv").as_posix(), "scope": "per_feature"},
+                    {"path": (compare_dir / "defect_report.csv").as_posix(), "scope": "per_feature"},
+                ]
+            )
+        manifest = _write_run_metrics_manifest(out_dir, metric_entries)
+        print(f"metrics_metadata.json: {manifest}")
         return 0
 
     if args.command == "gds-rasterize":
@@ -1640,11 +1857,23 @@ def main(argv: list[str] | None = None) -> int:
             xor_layer=args.xor_layer,
             local_bias_tile_um=args.local_bias_tile_um,
         )
-        print(f"Wrote metrics: {Path(args.out) / 'metrics.csv'}")
+        print(f"Wrote metrics: {result.metrics_csv}")
+        print(f"Wrote compare metrics: {result.compare_metrics_csv}")
+        print(f"Wrote bias sweep CSV: {result.bias_sweep_csv}")
+        if result.corner_tip_metrics_csv is not None:
+            print(f"Wrote corner/tip metrics: {result.corner_tip_metrics_csv}")
+        if result.corner_tip_debug_plot is not None:
+            print(f"Wrote corner/tip debug plot: {result.corner_tip_debug_plot}")
+        if result.defect_report_csv is not None:
+            print(f"Wrote defect report: {result.defect_report_csv}")
+        if result.defect_debug_plot is not None:
+            print(f"Wrote defect debug plot: {result.defect_debug_plot}")
         print(f"Wrote XOR GDS: {Path(args.out) / 'xor_result.gds'}")
         print(f"Wrote bias plot: {Path(args.out) / 'xor_vs_bias.png'}")
         print(f"XOR area (um^2): {result.xor_area_um2:.6f}")
         print(f"XOR area fraction: {result.xor_area_fraction:.6f}")
+        print(f"IoU: {result.iou:.6f}")
+        print(f"Dice: {result.dice:.6f}")
         print(f"Best-fit bias (um): {result.best_fit_bias_um:.6f}")
         if result.local_bias_csv is not None:
             print(f"Wrote local bias CSV: {result.local_bias_csv}")
@@ -1661,7 +1890,7 @@ def main(argv: list[str] | None = None) -> int:
             layer = int(args.layer)
             datatype = 0
 
-        csv_path, dbg_path, features, gaps = run_measure_cd_cli(
+        csv_path, feature_csv_path, gap_csv_path, dbg_path, features, gaps = run_measure_cd_cli(
             warped_image_path=args.warped_image,
             gds_path=args.gds,
             layer=layer,
@@ -1672,6 +1901,8 @@ def main(argv: list[str] | None = None) -> int:
             cell_name=args.cell_name,
         )
         print(f"Wrote CD metrics: {csv_path}")
+        print(f"Wrote CD feature metrics: {feature_csv_path}")
+        print(f"Wrote gap feature metrics: {gap_csv_path}")
         print(f"Wrote debug image: {dbg_path}")
         print(f"Measured features: {len(features)}")
         print(f"Measured gaps: {len(gaps)}")

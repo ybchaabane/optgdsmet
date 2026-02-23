@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +11,10 @@ import cv2
 import gdstk
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, map_coordinates
+
+from optgdsmet.gds.layout import read_gds_polygons
+from optgdsmet.geometry.frame import GdsFrame
+from optgdsmet.io.metadata import write_metrics_metadata
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,8 @@ class FeatureMeasurement:
     center_um: tuple[float, float]
     tangent_um: tuple[float, float]
     length_um: float
+    feature_class: str
+    confidence_score: float
 
 
 @dataclass(frozen=True)
@@ -47,28 +52,16 @@ class GapMeasurement:
     design_gap_um: float
     measured_gap_um: float
     gap_bias_um: float
+    confidence_score: float
 
 
 def _load_transform_frame(transform_json: str | Path) -> FrameInfo:
-    payload = json.loads(Path(transform_json).read_text(encoding="utf-8"))
-    bbox = payload.get("bbox_um", {})
-    required = ("xmin", "ymin", "xmax", "ymax")
-    if any(key not in bbox for key in required):
-        raise ValueError("transform.json must contain bbox_um with xmin,ymin,xmax,ymax")
-    pixel_size = float(payload.get("pixel_size_um", 0.0))
-    if pixel_size <= 0:
-        raise ValueError("transform.json must contain positive pixel_size_um")
-    return FrameInfo(
-        bbox_um=(float(bbox["xmin"]), float(bbox["ymin"]), float(bbox["xmax"]), float(bbox["ymax"])),
-        pixel_size_um=pixel_size,
-    )
+    frame = GdsFrame.from_transform_json(transform_json)
+    return FrameInfo(bbox_um=frame.bbox_um, pixel_size_um=frame.pixel_size_um)
 
 
 def _um_to_px(points_um: np.ndarray, frame: FrameInfo) -> np.ndarray:
-    xmin, _, _, ymax = frame.bbox_um
-    cols = (points_um[:, 0] - xmin) / frame.pixel_size_um - 0.5
-    rows = (ymax - points_um[:, 1]) / frame.pixel_size_um - 0.5
-    return np.column_stack([cols, rows])
+    return GdsFrame(bbox_um=frame.bbox_um, pixel_size_um=frame.pixel_size_um).um_to_px(points_um)
 
 
 def _load_design_polygons(gds_path: str | Path, layer: int, datatype: int, cell_name: str | None) -> list[np.ndarray]:
@@ -85,9 +78,27 @@ def _load_design_polygons(gds_path: str | Path, layer: int, datatype: int, cell_
 
     polygons = cell.get_polygons(apply_repetitions=True, include_paths=True, layer=layer, datatype=datatype)
     out = [np.asarray(poly.points, dtype=np.float64) for poly in polygons if poly.points.shape[0] >= 3]
-    if not out:
-        raise ValueError(f"No polygons found for layer/datatype {layer}/{datatype}")
-    return out
+    if out:
+        return out
+
+    # Fallback: many real GDS files use unexpected datatypes; keep layer match.
+    try:
+        layer_only = read_gds_polygons(gds_path, cell_name=cell_name, layers=[layer])
+        if layer_only:
+            return layer_only
+    except ValueError:
+        pass
+
+    all_polys = cell.get_polygons(apply_repetitions=True, include_paths=True)
+    combos = sorted({(int(poly.layer), int(poly.datatype)) for poly in all_polys})
+    combos_str = ", ".join(f"{layer_id}/{datatype_id}" for layer_id, datatype_id in combos[:16])
+    if len(combos) > 16:
+        combos_str = f"{combos_str}, ..."
+    raise ValueError(
+        f"No polygons found for layer/datatype {layer}/{datatype}. "
+        f"Available layer/datatype pairs in selected cell: {combos_str or 'none'}"
+    )
+    
 
 
 def _grayscale(image: np.ndarray) -> np.ndarray:
@@ -225,6 +236,12 @@ def _measure_single_feature(
     w = np.asarray(widths, dtype=np.float64)
     mean_w = float(np.mean(w))
     std_w = float(np.std(w, ddof=0))
+    sample_score = min(1.0, float(len(widths)) / 12.0)
+    std_rel = std_w / max(1e-6, float(design_width_um))
+    stability_score = float(np.exp(-std_rel / 0.30))
+    bias_rel = abs(mean_w - design_width_um) / max(1e-6, float(design_width_um))
+    bias_score = float(np.exp(-bias_rel / 0.40))
+    confidence = float(np.clip(0.45 * sample_score + 0.40 * stability_score + 0.15 * bias_score, 0.0, 1.0))
 
     meas = FeatureMeasurement(
         feature_id=feature_id,
@@ -236,6 +253,8 @@ def _measure_single_feature(
         center_um=(float(center[0]), float(center[1])),
         tangent_um=(float(tangent[0]), float(tangent[1])),
         length_um=float(length_um),
+        feature_class="straight_rect",
+        confidence_score=confidence,
     )
     return meas, debug_segments
 
@@ -274,6 +293,7 @@ def _compute_gap_measurements(features: list[FeatureMeasurement], max_angle_deg:
                 continue
 
             measured_gap = normal_dist - 0.5 * (a.measured_width_mean_um + b.measured_width_mean_um)
+            gap_conf = float(min(a.confidence_score, b.confidence_score))
             out.append(
                 GapMeasurement(
                     gap_id=f"gap_{gap_idx}",
@@ -282,6 +302,7 @@ def _compute_gap_measurements(features: list[FeatureMeasurement], max_angle_deg:
                     design_gap_um=float(design_gap),
                     measured_gap_um=float(measured_gap),
                     gap_bias_um=float(measured_gap - design_gap),
+                    confidence_score=gap_conf,
                 )
             )
             gap_idx += 1
@@ -364,6 +385,7 @@ def write_cd_metrics_csv(
                 "std_um",
                 "bias_um",
                 "n_samples",
+                "confidence_score",
             ]
         )
         for f in features:
@@ -378,6 +400,7 @@ def write_cd_metrics_csv(
                     f"{f.measured_width_std_um:.6f}",
                     f"{f.width_bias_um:.6f}",
                     f.num_samples,
+                    f"{f.confidence_score:.6f}",
                 ]
             )
         for g in gaps:
@@ -392,9 +415,101 @@ def write_cd_metrics_csv(
                     "",
                     f"{g.gap_bias_um:.6f}",
                     "",
+                    f"{g.confidence_score:.6f}",
                 ]
             )
+    write_metrics_metadata(
+        out_path,
+        metric_scope="mixed_global_per_feature",
+        sign_conventions={"cd_bias_um": "positive=wider_than_design", "gap_bias_um": "positive=larger_gap_than_design"},
+    )
 
+    return out_path
+
+
+def write_cd_feature_metrics_csv(out_csv: str | Path, features: list[FeatureMeasurement]) -> Path:
+    """Write per-feature CD metrics with stable IDs and tags."""
+    out_path = Path(out_csv)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "feature_id",
+                "feature_class",
+                "center_x_um",
+                "center_y_um",
+                "tangent_x",
+                "tangent_y",
+                "length_um",
+                "design_width_um",
+                "measured_width_mean_um",
+                "measured_width_std_um",
+                "width_bias_um",
+                "num_samples",
+                "confidence_score",
+            ]
+        )
+        for f in features:
+            writer.writerow(
+                [
+                    f.feature_id,
+                    f.feature_class,
+                    f"{f.center_um[0]:.6f}",
+                    f"{f.center_um[1]:.6f}",
+                    f"{f.tangent_um[0]:.6f}",
+                    f"{f.tangent_um[1]:.6f}",
+                    f"{f.length_um:.6f}",
+                    f"{f.design_width_um:.6f}",
+                    f"{f.measured_width_mean_um:.6f}",
+                    f"{f.measured_width_std_um:.6f}",
+                    f"{f.width_bias_um:.6f}",
+                    f"{f.num_samples}",
+                    f"{f.confidence_score:.6f}",
+                ]
+            )
+    write_metrics_metadata(
+        out_path,
+        metric_scope="per_feature",
+        sign_conventions={"width_bias_um": "positive=wider_than_design"},
+    )
+    return out_path
+
+
+def write_gap_feature_metrics_csv(out_csv: str | Path, gaps: list[GapMeasurement]) -> Path:
+    """Write per-gap metrics with linked feature IDs."""
+    out_path = Path(out_csv)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "gap_id",
+                "feature_a",
+                "feature_b",
+                "design_gap_um",
+                "measured_gap_um",
+                "gap_bias_um",
+                "confidence_score",
+            ]
+        )
+        for g in gaps:
+            writer.writerow(
+                [
+                    g.gap_id,
+                    g.feature_a,
+                    g.feature_b,
+                    f"{g.design_gap_um:.6f}",
+                    f"{g.measured_gap_um:.6f}",
+                    f"{g.gap_bias_um:.6f}",
+                    f"{g.confidence_score:.6f}",
+                ]
+            )
+    write_metrics_metadata(
+        out_path,
+        metric_scope="per_feature",
+        sign_conventions={"gap_bias_um": "positive=larger_gap_than_design"},
+    )
     return out_path
 
 
@@ -405,9 +520,11 @@ def run_measure_cd_cli(
     datatype: int,
     out_csv_path: str | Path,
     debug_path: str | Path,
+    out_feature_csv_path: str | Path | None = None,
+    out_gap_csv_path: str | Path | None = None,
     transform_json_path: str | Path | None = None,
     cell_name: str | None = None,
-) -> tuple[Path, Path, list[FeatureMeasurement], list[GapMeasurement]]:
+) -> tuple[Path, Path, Path, Path, list[FeatureMeasurement], list[GapMeasurement]]:
     """CLI-facing wrapper for CD and gap metrology."""
     warped_path = Path(warped_image_path)
     image = cv2.imread(str(warped_path), cv2.IMREAD_UNCHANGED)
@@ -430,9 +547,18 @@ def run_measure_cd_cli(
     )
 
     csv_path = write_cd_metrics_csv(out_csv_path, features=features, gaps=gaps)
+    out_csv_base = Path(out_csv_path)
+    feature_csv = write_cd_feature_metrics_csv(
+        out_feature_csv_path if out_feature_csv_path is not None else out_csv_base.with_name("cd_feature_metrics.csv"),
+        features=features,
+    )
+    gap_csv = write_gap_feature_metrics_csv(
+        out_gap_csv_path if out_gap_csv_path is not None else out_csv_base.with_name("gap_feature_metrics.csv"),
+        gaps=gaps,
+    )
     dbg_path = Path(debug_path)
     dbg_path.parent.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(dbg_path), debug):
         raise ValueError(f"Failed to write debug image: {dbg_path}")
 
-    return csv_path, dbg_path, features, gaps
+    return csv_path, feature_csv, gap_csv, dbg_path, features, gaps
