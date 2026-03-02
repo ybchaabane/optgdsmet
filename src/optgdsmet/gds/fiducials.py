@@ -8,6 +8,21 @@ import cv2
 import numpy as np
 
 
+# ── sub-pixel helpers ────────────────────────────────────────────────────────
+
+
+def _quadratic_subpixel_peak(profile: np.ndarray, index: int) -> float:
+    """Refine a discrete argmax to sub-pixel precision using a quadratic fit."""
+    if index <= 0 or index >= len(profile) - 1:
+        return float(index)
+    y0, y1, y2 = float(profile[index - 1]), float(profile[index]), float(profile[index + 1])
+    denom = y0 - 2.0 * y1 + y2
+    if abs(denom) < 1e-9:
+        return float(index)
+    delta = 0.5 * (y0 - y2) / denom
+    return float(index) + float(np.clip(delta, -1.0, 1.0))
+
+
 @dataclass(frozen=True)
 class InferredGDSFiducials:
     """Auto-inferred GDS fiducial centers in both pixel and micron coordinates."""
@@ -53,7 +68,9 @@ def infer_corner_fiducials_from_gds_mask(
         "BR": lambda x, y: x >= 0.5 * w and y >= 0.5 * h,
     }
 
-    candidate_idx = [i for i in range(1, n_labels) if int(stats[i, cv2.CC_STAT_AREA]) >= min_component_area_px]
+    candidate_idx = [
+        i for i in range(1, n_labels) if int(stats[i, cv2.CC_STAT_AREA]) >= min_component_area_px
+    ]
     if not candidate_idx:
         raise ValueError("No sufficiently large connected components found for fiducial inference.")
 
@@ -65,16 +82,25 @@ def infer_corner_fiducials_from_gds_mask(
         return x + 0.5 * (bw - 1.0), y + 0.5 * (bh - 1.0)
 
     def _cross_center(idx: int) -> tuple[float, float]:
-        """Estimate cross center within fiducial ROI, avoiding frame/corner-box bias."""
+        """Estimate cross center within fiducial ROI, avoiding frame/corner-box bias.
+
+        Uses the same centroid convention as the image-side fiducial detector:
+        sub-pixel quadratic refinement of the projection-profile peak, blended
+        55 % with the component bounding-box center (45 %).  This ensures both
+        sides of the affine equation share the same systematic centroid
+        definition so the 3-point exact solve is unbiased.
+        """
         x = int(stats[idx, cv2.CC_STAT_LEFT])
         y = int(stats[idx, cv2.CC_STAT_TOP])
         bw = int(stats[idx, cv2.CC_STAT_WIDTH])
         bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
-        # Use all geometry within the fiducial ROI (frame + cross + corner box),
-        # then focus on the central window to lock onto the cross intersection.
+
+        # Bounding-box center (pixel-center convention: first pixel has index 0).
+        bbox_cx, bbox_cy = _bbox_center(idx)
+
         roi = binary[y : y + bh, x : x + bw].astype(np.uint8)
 
-        # Focus on middle window to suppress outer box frame and corner tabs.
+        # Focus on middle 64 % window to suppress outer box frame and corner tabs.
         win_w = max(9, int(round(0.64 * bw)))
         win_h = max(9, int(round(0.64 * bh)))
         x0 = max(0, (bw - win_w) // 2)
@@ -82,26 +108,57 @@ def infer_corner_fiducials_from_gds_mask(
         core = roi[y0 : y0 + win_h, x0 : x0 + win_w]
         core_fill = float(np.mean(core))
         if core_fill > 0.45:
-            # Not cross-like (likely a filled/asymmetric blob in synthetic/debug cases).
-            # Keep geometric center so this cannot drift toward protrusions.
-            return _bbox_center(idx)
+            # Not cross-like (likely a filled/asymmetric blob in synthetic/debug
+            # cases).  Return bbox center without blending, matching image-side
+            # bbox-fallback behavior.
+            return bbox_cx, bbox_cy
 
         col_profile = core.sum(axis=0).astype(np.float32)
         row_profile = core.sum(axis=1).astype(np.float32)
         if col_profile.size == 0 or row_profile.size == 0:
-            return _bbox_center(idx)
+            return bbox_cx, bbox_cy
 
         # Prefer peaks near the middle to avoid selecting frame lines.
         cx_mid = 0.5 * (col_profile.size - 1.0)
         cy_mid = 0.5 * (row_profile.size - 1.0)
-        col_prior = np.exp(-0.5 * ((np.arange(col_profile.size, dtype=np.float32) - cx_mid) / max(2.0, 0.20 * col_profile.size)) ** 2)
-        row_prior = np.exp(-0.5 * ((np.arange(row_profile.size, dtype=np.float32) - cy_mid) / max(2.0, 0.20 * row_profile.size)) ** 2)
-        cx_prof = float(np.argmax(col_profile * col_prior))
-        cy_prof = float(np.argmax(row_profile * row_prior))
+        col_prior = np.exp(
+            -0.5
+            * (
+                (np.arange(col_profile.size, dtype=np.float32) - cx_mid)
+                / max(2.0, 0.20 * col_profile.size)
+            )
+            ** 2
+        )
+        row_prior = np.exp(
+            -0.5
+            * (
+                (np.arange(row_profile.size, dtype=np.float32) - cy_mid)
+                / max(2.0, 0.20 * row_profile.size)
+            )
+            ** 2
+        )
 
-        cx_local = cx_prof
-        cy_local = cy_prof
-        return float(x + x0 + cx_local), float(y + y0 + cy_local)
+        weighted_col = col_profile * col_prior
+        weighted_row = row_profile * row_prior
+
+        ci = int(np.argmax(weighted_col))
+        ri = int(np.argmax(weighted_row))
+
+        # Sub-pixel quadratic refinement — mirrors _quadratic_subpixel_peak in
+        # vision/fiducials.py so GDS and image sides share identical precision.
+        cx_sub = _quadratic_subpixel_peak(weighted_col, ci)
+        cy_sub = _quadratic_subpixel_peak(weighted_row, ri)
+
+        # Cross center in full raster pixel coordinates.
+        cx_cross = float(x + x0) + cx_sub
+        cy_cross = float(y + y0) + cy_sub
+
+        # 55 / 45 blend matching the image-side detector.  Both sides of the
+        # affine equation now use the same centroid definition so the 3-point
+        # exact solve is unbiased.
+        cx = 0.55 * cx_cross + 0.45 * bbox_cx
+        cy = 0.55 * cy_cross + 0.45 * bbox_cy
+        return cx, cy
 
     min_corner_span = max(12.0, 0.03 * min(float(h), float(w)))
 
@@ -145,7 +202,9 @@ def infer_corner_fiducials_from_gds_mask(
             if dist > corner_dist_limit:
                 continue
             if ref_span is not None:
-                span = min(float(stats[idx, cv2.CC_STAT_WIDTH]), float(stats[idx, cv2.CC_STAT_HEIGHT]))
+                span = min(
+                    float(stats[idx, cv2.CC_STAT_WIDTH]), float(stats[idx, cv2.CC_STAT_HEIGHT])
+                )
                 if span < 0.65 * ref_span or span > 1.55 * ref_span:
                     continue
             nearby.append((dist, idx))
@@ -160,7 +219,8 @@ def infer_corner_fiducials_from_gds_mask(
                 best_idx = min(
                     tight,
                     key=lambda i: abs(
-                        min(float(stats[i, cv2.CC_STAT_WIDTH]), float(stats[i, cv2.CC_STAT_HEIGHT])) - ref_span
+                        min(float(stats[i, cv2.CC_STAT_WIDTH]), float(stats[i, cv2.CC_STAT_HEIGHT]))
+                        - ref_span
                     ),
                 )
             else:
@@ -178,7 +238,9 @@ def infer_corner_fiducials_from_gds_mask(
 
     # Use the inferred cross center so image-side and GDS-side fiducials share
     # the same geometric definition (cross intersection, not box center).
-    points_raw = np.array([list(_cross_center(selected[k])) for k in ("TL", "BL", "BR")], dtype=np.float64)
+    points_raw = np.array(
+        [list(_cross_center(selected[k])) for k in ("TL", "BL", "BR")], dtype=np.float64
+    )
     # Canonicalize as TL, BL, BR in raster coordinates (y down).
     br_idx = int(np.argmax(points_raw[:, 0]))
     left_idx = [i for i in range(3) if i != br_idx]
@@ -195,6 +257,10 @@ def infer_corner_fiducials_from_gds_mask(
         cv2.drawMarker(debug, center, (0, 0, 255), cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
         text_size, _ = cv2.getTextSize(fid, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
         text_origin = (center[0] - text_size[0] // 2, max(text_size[1] + 2, center[1] - 14))
-        cv2.putText(debug, fid, text_origin, cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
+        cv2.putText(
+            debug, fid, text_origin, cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA
+        )
 
-    return InferredGDSFiducials(ids=ids, points_px=points_px, points_um=points_um, debug_overlay_bgr=debug)
+    return InferredGDSFiducials(
+        ids=ids, points_px=points_px, points_um=points_um, debug_overlay_bgr=debug
+    )

@@ -114,7 +114,9 @@ def _build_cross_box_template(size_px: int) -> np.ndarray:
     return template
 
 
-def _local_maxima_points(score_map: np.ndarray, threshold: float, min_distance: int) -> list[tuple[int, int]]:
+def _local_maxima_points(
+    score_map: np.ndarray, threshold: float, min_distance: int
+) -> list[tuple[int, int]]:
     kernel = np.ones((2 * min_distance + 1, 2 * min_distance + 1), dtype=np.uint8)
     dilated = cv2.dilate(score_map, kernel)
     maxima_mask = (score_map >= dilated) & (score_map >= threshold)
@@ -249,7 +251,14 @@ def _select_three_corners(
             if not quadrant_checks[label](det.x_px, det.y_px):
                 continue
             dist = float(np.hypot(det.x_px - target[0], det.y_px - target[1]))
-            cost = dist - 0.30 * max(0.0, det.score) * max(w, h)
+            # Score bonus: a perfect-score detection can be treated as if it were
+            # up to one fiducial-bbox width closer to the ideal corner position.
+            # Use the detection's own bbox size as reference, NOT the image
+            # dimensions (the previous max(w,h) led to bonus ~600 px which
+            # overwhelmed the geometric distance term entirely).
+            fid_span = float(max(det.bbox_px[2], det.bbox_px[3]))
+            score_bonus = 0.35 * max(0.0, det.score) * fid_span
+            cost = dist - score_bonus
             if cost < best_cost:
                 best_cost = cost
                 best_idx = idx
@@ -260,7 +269,9 @@ def _select_three_corners(
                 if idx in used or det.y_px >= y_limit:
                     continue
                 dist = float(np.hypot(det.x_px - target[0], det.y_px - target[1]))
-                cost = dist - 0.20 * max(0.0, det.score) * max(w, h)
+                fid_span = float(max(det.bbox_px[2], det.bbox_px[3]))
+                score_bonus = 0.25 * max(0.0, det.score) * fid_span
+                cost = dist - score_bonus
                 if cost < best_cost:
                     best_cost = cost
                     best_idx = idx
@@ -288,7 +299,11 @@ def detect_fiducials(image: np.ndarray, config: FiducialSpec) -> list[FiducialDe
         raise ValueError("config.exclude_bottom_frac must be in [0, 1).")
 
     gray = _to_uint8_gray(image)
-    target_count = 3 if (config.corner_mode == "tl_bl_br" and config.expected_count <= 0) else config.expected_count
+    target_count = (
+        3
+        if (config.corner_mode == "tl_bl_br" and config.expected_count <= 0)
+        else config.expected_count
+    )
     relaxed_scores: list[float] = [config.min_score]
     if target_count and target_count > 0:
         relaxed_scores.extend(
@@ -417,7 +432,9 @@ def annotate_fiducials(image: np.ndarray, detections: list[FiducialDetection]) -
         x, y, w, h = detection.bbox_px
         cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 220, 255), 2)
         center = (int(round(detection.x_px)), int(round(detection.y_px)))
-        cv2.drawMarker(annotated, center, (0, 0, 255), markerType=cv2.MARKER_CROSS, markerSize=12, thickness=2)
+        cv2.drawMarker(
+            annotated, center, (0, 0, 255), markerType=cv2.MARKER_CROSS, markerSize=12, thickness=2
+        )
         cv2.putText(
             annotated,
             f"{idx}: {detection.score:.2f}",

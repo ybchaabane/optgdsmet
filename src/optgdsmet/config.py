@@ -49,6 +49,9 @@ class PipelineConfig:
     pixel_size_nm_per_px: float
     fiducial_spec: FiducialSpec
     thresholds: dict[str, float]
+    ransac_threshold_um: float = 0.5
+    """Reprojection threshold for RANSAC affine fitting (µm).  Used when
+    more than 3 fiducials are available; ignored for the 3-point exact solve."""
 
 
 def _require_key(mapping: dict[str, Any], key: str, context: str) -> Any:
@@ -119,10 +122,14 @@ def load_config(path: str | Path) -> PipelineConfig:
         max_detections=_optional_int(fiducial_raw, "max_detections", 64, "config.fiducial_spec"),
         expected_count=_optional_int(fiducial_raw, "expected_count", 0, "config.fiducial_spec"),
         corner_mode=_optional_str(fiducial_raw, "corner_mode", "none"),
-        exclude_bottom_frac=_optional_float(fiducial_raw, "exclude_bottom_frac", 0.0, "config.fiducial_spec"),
+        exclude_bottom_frac=_optional_float(
+            fiducial_raw, "exclude_bottom_frac", 0.0, "config.fiducial_spec"
+        ),
     )
     if fiducial_spec.corner_mode not in {"none", "tl_bl_br"}:
-        raise ValueError("Config field must be one of {'none', 'tl_bl_br'}: config.fiducial_spec.corner_mode")
+        raise ValueError(
+            "Config field must be one of {'none', 'tl_bl_br'}: config.fiducial_spec.corner_mode"
+        )
     if fiducial_spec.expected_count < 0:
         raise ValueError("Config field must be >= 0: config.fiducial_spec.expected_count")
     if fiducial_spec.max_detections <= 0:
@@ -145,4 +152,5 @@ def load_config(path: str | Path) -> PipelineConfig:
         pixel_size_nm_per_px=pixel_size_nm_per_px,
         fiducial_spec=fiducial_spec,
         thresholds=thresholds,
+        ransac_threshold_um=_optional_float(raw, "ransac_threshold_um", 0.5, "config"),
     )

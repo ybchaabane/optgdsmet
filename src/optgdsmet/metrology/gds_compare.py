@@ -81,12 +81,18 @@ def _safe_fraction(numerator: float, denominator: float) -> float:
     return float(numerator / denominator)
 
 
-def _sweep_biases(start_um: float, stop_um: float, step_um: float) -> np.ndarray:
+def _sweep_biases(
+    start_um: float, stop_um: float, step_um: float, max_steps: int | None = None
+) -> np.ndarray:
     if step_um <= 0:
         raise ValueError("bias_step_um must be positive")
     n = int(np.floor((stop_um - start_um) / step_um)) + 1
     if n <= 0:
         raise ValueError("Invalid bias sweep range")
+    if max_steps is not None and n > max_steps:
+        # Coarsen so we don't exceed the step cap; always include both endpoints
+        biases = np.linspace(start_um, stop_um, max_steps, dtype=np.float64)
+        return biases
     return start_um + step_um * np.arange(n, dtype=np.float64)
 
 
@@ -108,7 +114,11 @@ def _iter_polygon_coords(geom: Polygon | MultiPolygon) -> list[np.ndarray]:
     if isinstance(geom, Polygon):
         return [np.asarray(geom.exterior.coords[:-1], dtype=np.float64)]
     if isinstance(geom, MultiPolygon):
-        return [np.asarray(poly.exterior.coords[:-1], dtype=np.float64) for poly in geom.geoms if not poly.is_empty]
+        return [
+            np.asarray(poly.exterior.coords[:-1], dtype=np.float64)
+            for poly in geom.geoms
+            if not poly.is_empty
+        ]
     return []
 
 
@@ -129,7 +139,11 @@ def _iter_points_from_geometry(geom: Polygon | MultiPolygon | LineString) -> np.
     if isinstance(geom, Polygon):
         return np.asarray(geom.exterior.coords[:-1], dtype=np.float64)
     if isinstance(geom, MultiPolygon):
-        pts = [np.asarray(poly.exterior.coords[:-1], dtype=np.float64) for poly in geom.geoms if not poly.is_empty]
+        pts = [
+            np.asarray(poly.exterior.coords[:-1], dtype=np.float64)
+            for poly in geom.geoms
+            if not poly.is_empty
+        ]
         return np.vstack(pts) if pts else np.zeros((0, 2), dtype=np.float64)
     if isinstance(geom, LineString):
         return np.asarray(geom.coords, dtype=np.float64)
@@ -193,9 +207,9 @@ def _compute_corner_tip_metrics(
         tangent = edges[axis_i] / (lengths[axis_i] + 1e-12)
         p0 = center - 0.5 * length * tangent
         p1 = center + 0.5 * length * tangent
-        probe_strip = LineString([(float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1]))]).buffer(
-            max(0.2, 0.7 * width), cap_style=2, join_style=2
-        )
+        probe_strip = LineString(
+            [(float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1]))]
+        ).buffer(max(0.2, 0.7 * width), cap_style=2, join_style=2)
         overlap = geom_printed.intersection(probe_strip)
         pts = _iter_points_from_geometry(overlap)
         if pts.shape[0] < 2:
@@ -211,9 +225,15 @@ def _compute_corner_tip_metrics(
 
     summary = {
         "corner_rounding_proxy_mean_um": float(np.mean(corner_pos)) if corner_pos.size > 0 else 0.0,
-        "corner_retreat_p95_um": float(np.quantile(corner_pos, 0.95)) if corner_pos.size > 0 else 0.0,
-        "line_end_shortening_mean_um": float(np.mean(shorten_vals)) if shorten_vals.size > 0 else 0.0,
-        "line_end_shortening_p95_um": float(np.quantile(shorten_vals, 0.95)) if shorten_vals.size > 0 else 0.0,
+        "corner_retreat_p95_um": float(np.quantile(corner_pos, 0.95))
+        if corner_pos.size > 0
+        else 0.0,
+        "line_end_shortening_mean_um": float(np.mean(shorten_vals))
+        if shorten_vals.size > 0
+        else 0.0,
+        "line_end_shortening_p95_um": float(np.quantile(shorten_vals, 0.95))
+        if shorten_vals.size > 0
+        else 0.0,
         "num_corner_samples": float(corner_rows.__len__()),
         "num_line_end_samples": float(line_end_rows.__len__()),
     }
@@ -240,12 +260,41 @@ def _write_corner_tip_outputs(
             "line_end_shortening_p95_um",
         ):
             writer.writerow(["summary", key, "", "", f"{summary[key]:.10f}", ""])
-        writer.writerow(["summary", "num_corner_samples", "", "", f"{summary['num_corner_samples']:.0f}", ""])
-        writer.writerow(["summary", "num_line_end_samples", "", "", f"{summary['num_line_end_samples']:.0f}", ""])
+        writer.writerow(
+            ["summary", "num_corner_samples", "", "", f"{summary['num_corner_samples']:.0f}", ""]
+        )
+        writer.writerow(
+            [
+                "summary",
+                "num_line_end_samples",
+                "",
+                "",
+                f"{summary['num_line_end_samples']:.0f}",
+                "",
+            ]
+        )
         for i, (x_um, y_um, retreat_um) in enumerate(corner_rows):
-            writer.writerow(["corner", f"corner_{i}", f"{x_um:.6f}", f"{y_um:.6f}", f"{retreat_um:.10f}", "signed_retreat"])
+            writer.writerow(
+                [
+                    "corner",
+                    f"corner_{i}",
+                    f"{x_um:.6f}",
+                    f"{y_um:.6f}",
+                    f"{retreat_um:.10f}",
+                    "signed_retreat",
+                ]
+            )
         for i, (poly_idx, shortening_um) in enumerate(line_end_rows):
-            writer.writerow(["line_end", f"line_end_{i}", "", "", f"{shortening_um:.10f}", f"feature_index={poly_idx}"])
+            writer.writerow(
+                [
+                    "line_end",
+                    f"line_end_{i}",
+                    "",
+                    "",
+                    f"{shortening_um:.10f}",
+                    f"feature_index={poly_idx}",
+                ]
+            )
     write_metrics_metadata(csv_path, metric_scope="per_feature")
 
     plot_path = out_dir / "corner_tip_debug.png"
@@ -298,7 +347,19 @@ def _write_defect_outputs(
     csv_path = out_dir / "defect_report.csv"
     with csv_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["defect_id", "defect_type", "area_um2", "centroid_x_um", "centroid_y_um", "bbox_xmin_um", "bbox_ymin_um", "bbox_xmax_um", "bbox_ymax_um"])
+        writer.writerow(
+            [
+                "defect_id",
+                "defect_type",
+                "area_um2",
+                "centroid_x_um",
+                "centroid_y_um",
+                "bbox_xmin_um",
+                "bbox_ymin_um",
+                "bbox_xmax_um",
+                "bbox_ymax_um",
+            ]
+        )
         idx = 0
         for defect_type, polys in (("open", open_polys), ("bridge", bridge_polys)):
             for poly in polys:
@@ -350,11 +411,13 @@ def compare_gds_files(
     cell_name_b: str | None = None,
     layers_a: list[int] | None = None,
     layers_b: list[int] | None = None,
-    bias_min_um: float = -1.0,
-    bias_max_um: float = 1.0,
-    bias_step_um: float = 0.02,
+    bias_min_um: float = -0.5,
+    bias_max_um: float = 0.5,
+    bias_step_um: float = 0.05,
     xor_layer: int = 201,
     local_bias_tile_um: float | None = None,
+    max_sweep_steps: int = 21,
+    sweep_simplify_tolerance_um: float = 0.002,
 ) -> GdsCompareResult:
     """Compute XOR metrics and best-fit global bias between two GDS files."""
     out_path = Path(out_dir)
@@ -377,11 +440,22 @@ def compare_gds_files(
     iou = _safe_fraction(intersection_area, union_area)
     dice = _safe_fraction(2.0 * intersection_area, _geometry_area(geom_a) + _geometry_area(geom_b))
 
-    sweep_bias = _sweep_biases(bias_min_um, bias_max_um, bias_step_um)
+    sweep_bias = _sweep_biases(bias_min_um, bias_max_um, bias_step_um, max_steps=max_sweep_steps)
     sweep_xor_area = np.zeros_like(sweep_bias)
 
+    # Pre-simplify geom_a if it has many vertices, to speed up the buffer sweep.
+    # Using the GDS manufacturing grid (sweep_simplify_tolerance_um) as tolerance
+    # preserves shape accuracy while dramatically reducing vertex count.
+    geom_a_sweep = (
+        geom_a.simplify(sweep_simplify_tolerance_um, preserve_topology=True)
+        if sweep_simplify_tolerance_um > 0
+        else geom_a
+    )
+    if geom_a_sweep.is_empty:
+        geom_a_sweep = geom_a  # fallback if simplification collapses geometry
+
     for i, bias in enumerate(sweep_bias):
-        biased_design = _buffer_geometry(geom_a, float(bias))
+        biased_design = _buffer_geometry(geom_a_sweep, float(bias))
         xor_b = biased_design.symmetric_difference(geom_b)
         sweep_xor_area[i] = _geometry_area(xor_b)
 
@@ -451,8 +525,12 @@ def compare_gds_files(
 
     local_csv: Path | None = None
     local_plot: Path | None = None
-    corner_tip_csv, corner_tip_plot = _write_corner_tip_outputs(out_path, geom_design=geom_a, geom_printed=geom_b)
-    defect_csv, defect_plot = _write_defect_outputs(out_path, geom_design=geom_a, geom_printed=geom_b)
+    corner_tip_csv, corner_tip_plot = _write_corner_tip_outputs(
+        out_path, geom_design=geom_a, geom_printed=geom_b
+    )
+    defect_csv, defect_plot = _write_defect_outputs(
+        out_path, geom_design=geom_a, geom_printed=geom_b
+    )
     if local_bias_tile_um is not None and local_bias_tile_um > 0:
         minx, miny, maxx, maxy = union_geom.bounds
         tx = float(local_bias_tile_um)
@@ -490,9 +568,27 @@ def compare_gds_files(
         local_csv = out_path / "local_bias_map.csv"
         with local_csv.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["x_center_um", "y_center_um", "best_bias_um", "best_xor_area_um2", "tile_x0_um", "tile_y0_um"])
+            writer.writerow(
+                [
+                    "x_center_um",
+                    "y_center_um",
+                    "best_bias_um",
+                    "best_xor_area_um2",
+                    "tile_x0_um",
+                    "tile_y0_um",
+                ]
+            )
             for row in rows:
-                writer.writerow([f"{row[0]:.6f}", f"{row[1]:.6f}", f"{row[2]:.6f}", f"{row[3]:.6f}", f"{row[4]:.6f}", f"{row[5]:.6f}"])
+                writer.writerow(
+                    [
+                        f"{row[0]:.6f}",
+                        f"{row[1]:.6f}",
+                        f"{row[2]:.6f}",
+                        f"{row[3]:.6f}",
+                        f"{row[4]:.6f}",
+                        f"{row[5]:.6f}",
+                    ]
+                )
         write_metrics_metadata(local_csv, metric_scope="per_tile")
 
         local_plot = out_path / "local_bias_map.png"

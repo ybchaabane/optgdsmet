@@ -38,6 +38,8 @@ class ResidualSummary:
     predicted_um: np.ndarray
     residuals_um: np.ndarray
     rms_um: float
+    rms_inliers_um: float = float("nan")
+    """RMS residual computed only over RANSAC inlier points (preferred quality metric)."""
 
 
 @dataclass(frozen=True)
@@ -152,7 +154,9 @@ def _infer_corner_indices(points: np.ndarray) -> dict[str, int]:
     return mapping
 
 
-def _match_by_corner_labels(px_table: FiducialTable, gds_table: FiducialTable) -> MatchedFiducials | None:
+def _match_by_corner_labels(
+    px_table: FiducialTable, gds_table: FiducialTable
+) -> MatchedFiducials | None:
     """Match when image CSV provides TL/BL/BR-like labels but GDS uses generic IDs."""
     px_index = {str(fid).strip().upper(): i for i, fid in enumerate(px_table.ids)}
     if not {"TL", "BL", "BR"}.issubset(px_index):
@@ -186,7 +190,9 @@ def _scaled_points(points: np.ndarray) -> np.ndarray:
     return centered / scale
 
 
-def _match_by_hungarian(px_table: FiducialTable, gds_table: FiducialTable, gate: float) -> MatchedFiducials:
+def _match_by_hungarian(
+    px_table: FiducialTable, gds_table: FiducialTable, gate: float
+) -> MatchedFiducials:
     px_n = _scaled_points(px_table.points)
     gds_n = _scaled_points(gds_table.points)
 
@@ -200,10 +206,14 @@ def _match_by_hungarian(px_table: FiducialTable, gds_table: FiducialTable, gate:
     px_idx = row_ind[keep]
     gds_idx = col_ind[keep]
     ids = [f"pair_{i}" for i in range(len(px_idx))]
-    return MatchedFiducials(ids=ids, image_px=px_table.points[px_idx], gds_um=gds_table.points[gds_idx])
+    return MatchedFiducials(
+        ids=ids, image_px=px_table.points[px_idx], gds_um=gds_table.points[gds_idx]
+    )
 
 
-def _match_by_nearest(px_table: FiducialTable, gds_table: FiducialTable, gate: float) -> MatchedFiducials:
+def _match_by_nearest(
+    px_table: FiducialTable, gds_table: FiducialTable, gate: float
+) -> MatchedFiducials:
     px_n = _scaled_points(px_table.points)
     gds_n = _scaled_points(gds_table.points)
 
@@ -225,7 +235,9 @@ def _match_by_nearest(px_table: FiducialTable, gds_table: FiducialTable, gate: f
     px_idx = np.array([s[0] for s in selected], dtype=int)
     gds_idx = np.array([s[1] for s in selected], dtype=int)
     ids = [f"pair_{i}" for i in range(len(px_idx))]
-    return MatchedFiducials(ids=ids, image_px=px_table.points[px_idx], gds_um=gds_table.points[gds_idx])
+    return MatchedFiducials(
+        ids=ids, image_px=px_table.points[px_idx], gds_um=gds_table.points[gds_idx]
+    )
 
 
 def match_fiducials(
@@ -297,7 +309,9 @@ def estimate_affine_ransac(
     src = np.asarray(image_points_px, dtype=np.float64)
     dst = np.asarray(gds_points_um, dtype=np.float64)
     if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 2 or src.shape[0] < 3:
-        raise ValueError("image_points_px and gds_points_um must be Nx2 with N>=3 and matching shape.")
+        raise ValueError(
+            "image_points_px and gds_points_um must be Nx2 with N>=3 and matching shape."
+        )
 
     if model not in {"affine", "similarity"}:
         raise ValueError("model must be 'affine' or 'similarity'")
@@ -305,7 +319,9 @@ def estimate_affine_ransac(
     # With exactly 3 points and affine model, solve deterministically so all
     # correspondences are satisfied exactly (if non-degenerate).
     if src.shape[0] == 3 and model == "affine":
-        affine_2x3 = cv2.getAffineTransform(src.astype(np.float32), dst.astype(np.float32)).astype(np.float64)
+        affine_2x3 = cv2.getAffineTransform(src.astype(np.float32), dst.astype(np.float32)).astype(
+            np.float64
+        )
         inliers = np.ones((src.shape[0], 1), dtype=np.uint8)
     # With 3 points for similarity, avoid random sampling and use all points.
     elif src.shape[0] <= 3 and model == "similarity":
@@ -355,10 +371,25 @@ def estimate_affine_ransac(
     residuals = predicted - dst
     rms = float(np.sqrt(np.mean(np.sum(residuals**2, axis=1))))
 
-    inlier_mask = np.ones(src.shape[0], dtype=bool) if inliers is None else inliers.reshape(-1).astype(bool)
+    inlier_mask = (
+        np.ones(src.shape[0], dtype=bool) if inliers is None else inliers.reshape(-1).astype(bool)
+    )
+    inlier_res = residuals[inlier_mask]
+    rms_inliers = (
+        float(np.sqrt(np.mean(np.sum(inlier_res**2, axis=1))))
+        if inlier_res.shape[0] > 0
+        else float("nan")
+    )
+
     out_ids = ids if ids is not None else [str(i) for i in range(src.shape[0])]
 
-    summary = ResidualSummary(ids=out_ids, predicted_um=predicted, residuals_um=residuals, rms_um=rms)
+    summary = ResidualSummary(
+        ids=out_ids,
+        predicted_um=predicted,
+        residuals_um=residuals,
+        rms_um=rms,
+        rms_inliers_um=rms_inliers,
+    )
     return RegistrationFit(transform_px_to_um=transform, inlier_mask=inlier_mask, residuals=summary)
 
 
@@ -422,7 +453,9 @@ def refine_transform_weighted(
     src = np.asarray(image_points_px, dtype=np.float64)
     dst = np.asarray(gds_points_um, dtype=np.float64)
     if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 2 or src.shape[0] < 3:
-        raise ValueError("image_points_px and gds_points_um must be Nx2 with N>=3 and matching shape.")
+        raise ValueError(
+            "image_points_px and gds_points_um must be Nx2 with N>=3 and matching shape."
+        )
     if initial_transform_px_to_um.shape != (3, 3):
         raise ValueError("initial_transform_px_to_um must be 3x3")
     if model not in {"affine", "similarity"}:
@@ -478,8 +511,26 @@ def refine_transform_weighted(
     predicted = points_apply_transform(src, transform)
     residuals = predicted - dst
     rms = float(np.sqrt(np.mean(np.sum(residuals**2, axis=1))))
+
+    # Guard: if the unweighted RMS worsened (can happen because the optimizer
+    # minimises the *weighted* objective), fall back to the initial transform.
+    pred_init = points_apply_transform(src, initial_transform_px_to_um)
+    rms_init = float(np.sqrt(np.mean(np.sum((pred_init - dst) ** 2, axis=1))))
+    if rms > rms_init:
+        transform = initial_transform_px_to_um.copy()
+        predicted = pred_init
+        residuals = pred_init - dst
+        rms = rms_init
+
     out_ids = ids if ids is not None else [str(i) for i in range(src.shape[0])]
-    summary = ResidualSummary(ids=out_ids, predicted_um=predicted, residuals_um=residuals, rms_um=rms)
+    # All points are used in refine_transform_weighted (no outlier rejection).
+    summary = ResidualSummary(
+        ids=out_ids,
+        predicted_um=predicted,
+        residuals_um=residuals,
+        rms_um=rms,
+        rms_inliers_um=rms,
+    )
     inlier_mask = np.ones(src.shape[0], dtype=bool)
     return RegistrationFit(transform_px_to_um=transform, inlier_mask=inlier_mask, residuals=summary)
 
@@ -500,7 +551,9 @@ def estimate_pixel_size_um(transform_px_to_um: np.ndarray) -> float:
     return max(1e-6, 0.5 * (col0 + col1))
 
 
-def compute_bbox_from_gds_points(points_um: np.ndarray, margin_um: float = 0.0) -> tuple[float, float, float, float]:
+def compute_bbox_from_gds_points(
+    points_um: np.ndarray, margin_um: float = 0.0
+) -> tuple[float, float, float, float]:
     """Compute XY bounds from nominal GDS fiducial positions."""
     points = np.asarray(points_um, dtype=np.float64)
     if points.ndim != 2 or points.shape[1] != 2 or points.shape[0] == 0:
@@ -513,6 +566,83 @@ def compute_bbox_from_gds_points(points_um: np.ndarray, margin_um: float = 0.0) 
         float(max_xy[0] + margin_um),
         float(max_xy[1] + margin_um),
     )
+
+
+def validate_alignment(
+    matched: MatchedFiducials,
+    fit: RegistrationFit,
+    image_px_override: np.ndarray | None = None,
+) -> dict[str, float | list[dict[str, float | str]]]:
+    """Compute and return per-fiducial residuals for alignment validation.
+
+    For a 3-point exact affine fit the residuals should be < 1e-3 µm.  Large
+    residuals (> 0.1 µm) indicate a centroid convention mismatch between the
+    image-side and GDS-side fiducial extraction and should be investigated
+    before running any metrology steps.
+
+    Parameters
+    ----------
+    matched:
+        Matched fiducial correspondences.
+    fit:
+        Estimated registration fit (residuals must already be populated).
+    image_px_override:
+        Optional Nx2 array of image pixel coordinates to use instead of
+        ``matched.image_px`` (e.g. when local refinement was applied after
+        matching).
+
+    Returns a dict with:
+      ``rms_um``          – overall RMS over all points (µm)
+      ``rms_inliers_um``  – RMS over inlier points only (µm, preferred metric)
+      ``per_fiducial``    – list of per-fiducial dicts with keys
+                            id, image_x_px, image_y_px, gds_x_um, gds_y_um,
+                            predicted_x_um, predicted_y_um,
+                            residual_x_um, residual_y_um, residual_norm_um, inlier
+    """
+    img_px = np.asarray(
+        image_px_override if image_px_override is not None else matched.image_px, dtype=np.float64
+    )
+    per: list[dict[str, float | str]] = []
+    for i, fid in enumerate(fit.residuals.ids):
+        rx = float(fit.residuals.residuals_um[i, 0])
+        ry = float(fit.residuals.residuals_um[i, 1])
+        norm = float(np.hypot(rx, ry))
+        per.append(
+            {
+                "id": str(fid),
+                "image_x_px": float(img_px[i, 0]) if i < img_px.shape[0] else float("nan"),
+                "image_y_px": float(img_px[i, 1]) if i < img_px.shape[0] else float("nan"),
+                "gds_x_um": float(matched.gds_um[i, 0]),
+                "gds_y_um": float(matched.gds_um[i, 1]),
+                "predicted_x_um": float(fit.residuals.predicted_um[i, 0]),
+                "predicted_y_um": float(fit.residuals.predicted_um[i, 1]),
+                "residual_x_um": rx,
+                "residual_y_um": ry,
+                "residual_norm_um": norm,
+                "inlier": int(fit.inlier_mask[i]),
+            }
+        )
+        LOGGER.debug(
+            "Fiducial %-4s  img=(%9.3f, %9.3f)px  gds=(%8.4f, %8.4f)µm  "
+            "pred=(%8.4f, %8.4f)µm  residual=(%+7.4f, %+7.4f)µm  norm=%6.4f µm%s",
+            fid,
+            img_px[i, 0] if i < img_px.shape[0] else float("nan"),
+            img_px[i, 1] if i < img_px.shape[0] else float("nan"),
+            matched.gds_um[i, 0],
+            matched.gds_um[i, 1],
+            fit.residuals.predicted_um[i, 0],
+            fit.residuals.predicted_um[i, 1],
+            rx,
+            ry,
+            norm,
+            "  [OUTLIER]" if not fit.inlier_mask[i] else "",
+        )
+
+    return {
+        "rms_um": float(fit.residuals.rms_um),
+        "rms_inliers_um": float(fit.residuals.rms_inliers_um),
+        "per_fiducial": per,
+    }
 
 
 def warp_image_to_gds(
@@ -551,7 +681,7 @@ def warp_image_to_gds(
         image,
         matrix_2x3,
         dsize=(width, height),
-        flags=cv2.INTER_LINEAR,
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
@@ -620,6 +750,7 @@ def refine_affine_with_ecc(
         dtype=np.float64,
     )
     um_to_gds_pixel = np.linalg.inv(gds_pixel_to_um)
+
     def _compose(ecc_matrix: np.ndarray) -> np.ndarray:
         return gds_pixel_to_um @ ecc_matrix @ um_to_gds_pixel @ transform_px_to_um
 
