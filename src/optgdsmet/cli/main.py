@@ -831,6 +831,20 @@ def main(argv: list[str] | None = None) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         cfg_pixel_size_um = cfg.pixel_size_nm_per_px / 1000.0
 
+        # Subdirectory layout:
+        #   debug/        – intermediate rasters, preprocessed images, fiducial annotation
+        #   registration/ – transform JSON, residuals, warped images, fiducial CSVs
+        #   metrology/    – edge-distance maps, CD, compare XOR
+        #   qc/           – HTML report and colour overlays
+        debug_dir = out_dir / "debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        reg_dir = out_dir / "registration"
+        reg_dir.mkdir(parents=True, exist_ok=True)
+        met_dir = out_dir / "metrology"
+        met_dir.mkdir(parents=True, exist_ok=True)
+        qc_dir = out_dir / "qc"
+        qc_dir.mkdir(parents=True, exist_ok=True)
+
         # Debug: export exactly what GDS ingestion sees.
         logger.info("Debug: rasterize ingested GDS")
         ingested_polys = read_gds_polygons(args.gds)
@@ -839,10 +853,10 @@ def main(argv: list[str] | None = None) -> int:
             ingested_polys,
             pixel_size_um=cfg_pixel_size_um,
             bbox_um=ingested_bbox,
-            cache_dir=out_dir / ".cache_raster",
+            cache_dir=debug_dir / ".cache_raster",
             cache_tag=f"ingested:{args.gds}:{cfg_pixel_size_um}",
         )
-        ingested_png = out_dir / "gds_ingested.png"
+        ingested_png = debug_dir / "gds_ingested.png"
         if not cv2.imwrite(str(ingested_png), ingested_raster.mask * 255):
             raise ValueError(f"Failed to write ingested GDS debug image: {ingested_png}")
         ingested_meta = {
@@ -857,7 +871,7 @@ def main(argv: list[str] | None = None) -> int:
             "polygon_count": int(len(ingested_polys)),
             "mask_shape": [int(ingested_raster.mask.shape[0]), int(ingested_raster.mask.shape[1])],
         }
-        (out_dir / "gds_ingested.json").write_text(
+        (debug_dir / "gds_ingested.json").write_text(
             json.dumps(ingested_meta, indent=2), encoding="utf-8"
         )
 
@@ -881,16 +895,16 @@ def main(argv: list[str] | None = None) -> int:
                 denoise_ksize=3,
             )
             image_overlay = overlay_corr.image
-        preproc_path = out_dir / "image_preprocessed.png"
+        preproc_path = debug_dir / "image_preprocessed.png"
         if not cv2.imwrite(str(preproc_path), image):
             raise ValueError(f"Failed to write preprocessed image debug file: {preproc_path}")
-        overlay_preproc_path = out_dir / "image_overlay_preprocessed.png"
+        overlay_preproc_path = debug_dir / "image_overlay_preprocessed.png"
         if not cv2.imwrite(str(overlay_preproc_path), image_overlay):
             raise ValueError(
                 f"Failed to write overlay-preprocessed image debug file: {overlay_preproc_path}"
             )
         if preprocess_meta:
-            (out_dir / "image_preprocess_metadata.json").write_text(
+            (debug_dir / "image_preprocess_metadata.json").write_text(
                 json.dumps(preprocess_meta, indent=2),
                 encoding="utf-8",
             )
@@ -905,7 +919,7 @@ def main(argv: list[str] | None = None) -> int:
             exclude_bottom_frac=cfg.fiducial_spec.exclude_bottom_frac,
         )
         detections = detect_fiducials(image, config=detect_cfg)
-        fiducials_px_csv = out_dir / "fiducials_px.csv"
+        fiducials_px_csv = reg_dir / "fiducials_px.csv"
         detection_ids: list[str] = []
         with fiducials_px_csv.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
@@ -929,7 +943,7 @@ def main(argv: list[str] | None = None) -> int:
                     ]
                 )
         geometry = extract_fiducial_geometry(image, detections, ids=detection_ids)
-        geometry_csv = out_dir / "fiducial_geometry.csv"
+        geometry_csv = reg_dir / "fiducial_geometry.csv"
         with geometry_csv.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(
@@ -964,7 +978,7 @@ def main(argv: list[str] | None = None) -> int:
                     ]
                 )
 
-        fiducials_annot = out_dir / "fiducials_annot.png"
+        fiducials_annot = debug_dir / "fiducials_annot.png"
         annotated = annotate_fiducials(image, detections)
         if not cv2.imwrite(str(fiducials_annot), annotated):
             raise ValueError(f"Failed to write fiducial annotation image: {fiducials_annot}")
@@ -980,13 +994,13 @@ def main(argv: list[str] | None = None) -> int:
                 pixel_to_gds_affine=ingested_raster.pixel_to_gds_affine,
                 min_component_area_px=80,
             )
-            fiducials_gds_csv = out_dir / "fiducials_gds_auto.csv"
+            fiducials_gds_csv = debug_dir / "fiducials_gds_auto.csv"
             with fiducials_gds_csv.open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(["id", "layout_x_um", "layout_y_um"])
                 for fid, point in zip(inferred.ids, inferred.points_um, strict=False):
                     writer.writerow([fid, f"{point[0]:.6f}", f"{point[1]:.6f}"])
-            gds_auto_debug = out_dir / "gds_fiducials_auto.png"
+            gds_auto_debug = debug_dir / "gds_fiducials_auto.png"
             if not cv2.imwrite(str(gds_auto_debug), inferred.debug_overlay_bgr):
                 raise ValueError(f"Failed to write auto GDS fiducial debug image: {gds_auto_debug}")
             logger.info("Auto-inferred GDS fiducials written to %s", fiducials_gds_csv)
@@ -1000,7 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
             bbox_um=ingested_bbox,
             pixel_size_um=cfg_pixel_size_um,
             points_um=gds_table.points,
-            out_path=out_dir / "gds_ingested_with_fiducials.png",
+            out_path=debug_dir / "gds_ingested_with_fiducials.png",
         )
         if frac_inside < 0.5:
             raise ValueError(
@@ -1017,7 +1031,7 @@ def main(argv: list[str] | None = None) -> int:
                 initial_points_px=matched.image_px,
                 window_size_px=refine_window,
             )
-            refined_csv = out_dir / "fiducials_px_refined.csv"
+            refined_csv = reg_dir / "fiducials_px_refined.csv"
             with refined_csv.open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(["id", "x_px", "y_px"])
@@ -1099,7 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
         inlier_idx, outlier_idx = split_inlier_outlier_indices(fit.inlier_mask)
         logger.info("Registration inliers=%d outliers=%d", len(inlier_idx), len(outlier_idx))
 
-        excluded_csv = out_dir / "fiducials_excluded.csv"
+        excluded_csv = reg_dir / "fiducials_excluded.csv"
         with excluded_csv.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(["id", "image_x_px", "image_y_px", "nominal_x_um", "nominal_y_um"])
@@ -1125,7 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
                 design_polys,
                 pixel_size_um=cfg_pixel_size_um,
                 bbox_um=bbox_um,
-                cache_dir=out_dir / ".cache_raster",
+                cache_dir=debug_dir / ".cache_raster",
                 cache_tag=f"{args.gds}:{bbox_um}:{cfg_pixel_size_um}",
             )
             fit_transform, ecc_cc = refine_affine_with_ecc(
@@ -1182,7 +1196,7 @@ def main(argv: list[str] | None = None) -> int:
             transform_px_to_um=fit.transform_px_to_um,
             bbox_um=bbox_um,
             pixel_size_um=pixel_size_um,
-            out_path=out_dir / "warped_fiducials_debug.png",
+            out_path=reg_dir / "warped_fiducials_debug.png",
         )
         bbox_full_um = _expanded_bbox_with_image_footprint(
             image_shape_hw=(image_base.shape[0], image_base.shape[1]),
@@ -1203,22 +1217,22 @@ def main(argv: list[str] | None = None) -> int:
             transform_px_to_um=fit.transform_px_to_um,
             bbox_um=bbox_full_um,
             pixel_size_um=pixel_size_um,
-            out_path=out_dir / "warped_fiducials_debug_full.png",
+            out_path=reg_dir / "warped_fiducials_debug_full.png",
         )
         _render_image_fiducials_debug(
             image=image_overlay,
             image_points_px=matched_image_px,
             gds_points_um=matched.gds_um,
             transform_px_to_um=fit.transform_px_to_um,
-            out_path=out_dir / "image_fiducials_debug.png",
+            out_path=reg_dir / "image_fiducials_debug.png",
         )
 
-        transform_path = out_dir / "transform.json"
-        transform_full_path = out_dir / "transform_full.json"
-        residuals_path = out_dir / "residuals.csv"
-        warped_path = out_dir / "warped_to_gds.png"
-        warped_full_path = out_dir / "warped_to_gds_full.png"
-        residual_plot_path = out_dir / "residuals_quiver.png"
+        transform_path = reg_dir / "transform.json"
+        transform_full_path = reg_dir / "transform_full.json"
+        residuals_path = reg_dir / "residuals.csv"
+        warped_path = reg_dir / "warped_to_gds.png"
+        warped_full_path = reg_dir / "warped_to_gds_full.png"
+        residual_plot_path = reg_dir / "residuals_quiver.png"
 
         transform_payload = {
             "transform_px_to_um": fit.transform_px_to_um.tolist(),
@@ -1293,11 +1307,11 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Failed to write warped image: {warped_path}")
         if not cv2.imwrite(str(warped_full_path), warped_full.warped_image):
             raise ValueError(f"Failed to write full warped image: {warped_full_path}")
-        edges_mask_path = out_dir / "warped_edges.png"
-        edges_overlay_path = out_dir / "gds_edges_overlay.png"
-        edge_distance_stats_path = out_dir / "edge_distance_stats.csv"
-        edge_distance_map_path = out_dir / "edge_distance_map.png"
-        edge_distance_raster_path = out_dir / "edge_distance_signed_um.npy"
+        edges_mask_path = met_dir / "warped_edges.png"
+        edges_overlay_path = met_dir / "gds_edges_overlay.png"
+        edge_distance_stats_path = met_dir / "edge_distance_stats.csv"
+        edge_distance_map_path = met_dir / "edge_distance_map.png"
+        edge_distance_raster_path = met_dir / "edge_distance_signed_um.npy"
         warped_edges = detect_microscope_edges(
             warped_full.warped_image,
             edge_strength_quantile=args.edge_strength_quantile,
@@ -1318,7 +1332,7 @@ def main(argv: list[str] | None = None) -> int:
             ingested_polys,
             pixel_size_um=pixel_size_um,
             bbox_um=bbox_full_um,
-            cache_dir=out_dir / ".cache_raster",
+            cache_dir=debug_dir / ".cache_raster",
             cache_tag=f"{args.gds}:{bbox_full_um}:{pixel_size_um}:edge_distance",
         )
         edge_distance = compute_signed_edge_distance_um(
@@ -1345,8 +1359,8 @@ def main(argv: list[str] | None = None) -> int:
             valid_mask=warped_edges,
             bbox_um=bbox_full_um,
             tile_um=local_map_tile_um,
-            out_csv=out_dir / "local_edge_bias_map.csv",
-            out_png=out_dir / "local_edge_bias_map.png",
+            out_csv=met_dir / "local_edge_bias_map.csv",
+            out_png=met_dir / "local_edge_bias_map.png",
             metric_name="edge_bias_um",
             title="Local Signed Edge Bias (um)",
         )
@@ -1361,7 +1375,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # 3) QC report
         logger.info("Step 3/6: generate QC report")
-        qc_report = out_dir / "qc_report.html"
+        qc_report = qc_dir / "qc_report.html"
         generate_qc_report(
             image_path=overlay_preproc_path,
             gds_path=args.gds,
@@ -1375,9 +1389,9 @@ def main(argv: list[str] | None = None) -> int:
 
         # 4/5) Extract printed GDS and compare (optional extraction)
         logger.info("Step 4/6 and 5/6: extract printed GDS and compare")
-        compare_dir = out_dir / "compare"
-        printed_gds = out_dir / "printed_from_image.gds"
-        printed_mask = out_dir / "printed_mask.png"
+        compare_dir = met_dir / "compare"
+        printed_gds = met_dir / "printed_from_image.gds"
+        printed_mask = met_dir / "printed_mask.png"
         if not args.skip_printed_gds:
             extract_printed_gds_from_warped(
                 warped_image_path=warped_path,
@@ -1410,10 +1424,10 @@ def main(argv: list[str] | None = None) -> int:
                 gds_path=args.gds,
                 layer=cd_layer,
                 datatype=cd_datatype,
-                out_csv_path=out_dir / "cd_metrics.csv",
-                debug_path=out_dir / "cd_debug.png",
-                out_feature_csv_path=out_dir / "cd_feature_metrics.csv",
-                out_gap_csv_path=out_dir / "gap_feature_metrics.csv",
+                out_csv_path=met_dir / "cd_metrics.csv",
+                debug_path=met_dir / "cd_debug.png",
+                out_feature_csv_path=met_dir / "cd_feature_metrics.csv",
+                out_gap_csv_path=met_dir / "gap_feature_metrics.csv",
                 transform_json_path=transform_path,
             )
             confidence_threshold = (
@@ -1422,7 +1436,7 @@ def main(argv: list[str] | None = None) -> int:
                 else float(cfg.thresholds.get("measurement_confidence_threshold", 0.45))
             )
             confidence_threshold = float(np.clip(confidence_threshold, 0.0, 1.0))
-            excluded_measurements_csv = out_dir / "excluded_measurements.csv"
+            excluded_measurements_csv = met_dir / "excluded_measurements.csv"
             with excluded_measurements_csv.open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(["measurement_type", "id", "confidence_score", "reason"])
@@ -1442,7 +1456,7 @@ def main(argv: list[str] | None = None) -> int:
                 f for f in cd_features if float(f.confidence_score) >= confidence_threshold
             ]
             kept_cd_gaps = [g for g in cd_gaps if float(g.confidence_score) >= confidence_threshold]
-            confidence_summary_csv = out_dir / "measurement_confidence_summary.csv"
+            confidence_summary_csv = met_dir / "measurement_confidence_summary.csv"
             with confidence_summary_csv.open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(["metric", "value"])
@@ -1478,8 +1492,8 @@ def main(argv: list[str] | None = None) -> int:
                     values=feature_bias,
                     bbox_um=bbox_full_um,
                     tile_um=local_map_tile_um,
-                    out_csv=out_dir / "local_cd_bias_map.csv",
-                    out_png=out_dir / "local_cd_bias_map.png",
+                    out_csv=met_dir / "local_cd_bias_map.csv",
+                    out_png=met_dir / "local_cd_bias_map.png",
                     metric_name="cd_bias_um",
                     title="Local CD Bias (um)",
                 )
@@ -1506,8 +1520,8 @@ def main(argv: list[str] | None = None) -> int:
                         values=np.asarray(gap_bias, dtype=np.float64),
                         bbox_um=bbox_full_um,
                         tile_um=local_map_tile_um,
-                        out_csv=out_dir / "local_gap_bias_map.csv",
-                        out_png=out_dir / "local_gap_bias_map.png",
+                        out_csv=met_dir / "local_gap_bias_map.csv",
+                        out_png=met_dir / "local_gap_bias_map.png",
                         metric_name="gap_bias_um",
                         title="Local Gap Bias (um)",
                     )
@@ -1535,7 +1549,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Aggregating fabrication metrics")
         _printed_mask_arr = None
         if not args.skip_printed_gds:
-            _pm_path = out_dir / "printed_mask.png"
+            _pm_path = met_dir / "printed_mask.png"
             if _pm_path.exists():
                 import cv2 as _cv2_metrics  # noqa: PLC0415
 
@@ -1568,7 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         logger.info("Per-feature metrics: %s", metrics_per_feature_csv)
 
-        qc_overlay_path = out_dir / "qc_overlay.png"
+        qc_overlay_path = qc_dir / "qc_overlay.png"
         write_overlay_image(
             path=qc_overlay_path,
             warped_image=warped_full.warped_image,
@@ -1586,7 +1600,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"qc_report.html: {qc_report}")
         print(f"gds_ingested.png: {ingested_png}")
         print(f"fiducial_geometry.csv: {geometry_csv}")
-        print(f"gds_ingested_with_fiducials.png: {out_dir / 'gds_ingested_with_fiducials.png'}")
+        print(f"gds_ingested_with_fiducials.png: {debug_dir / 'gds_ingested_with_fiducials.png'}")
         print(f"warped_to_gds_full.png: {warped_full_path}")
         print(f"warped_edges.png: {edges_mask_path}")
         print(f"gds_edges_overlay.png: {edges_overlay_path}")
@@ -1595,17 +1609,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"edge_distance_signed_um.npy: {edge_distance_raster_path}")
         print(f"local_edge_bias_map.csv: {local_edge_map.csv_path}")
         print(f"local_edge_bias_map.png: {local_edge_map.png_path}")
-        print(f"warped_fiducials_debug.png: {out_dir / 'warped_fiducials_debug.png'}")
-        print(f"warped_fiducials_debug_full.png: {out_dir / 'warped_fiducials_debug_full.png'}")
-        print(f"image_fiducials_debug.png: {out_dir / 'image_fiducials_debug.png'}")
+        print(f"warped_fiducials_debug.png: {reg_dir / 'warped_fiducials_debug.png'}")
+        print(f"warped_fiducials_debug_full.png: {reg_dir / 'warped_fiducials_debug_full.png'}")
+        print(f"image_fiducials_debug.png: {reg_dir / 'image_fiducials_debug.png'}")
         if args.fiducials_gds is None:
-            print(f"fiducials_gds_auto.csv: {out_dir / 'fiducials_gds_auto.csv'}")
-            print(f"gds_fiducials_auto.png: {out_dir / 'gds_fiducials_auto.png'}")
+            print(f"fiducials_gds_auto.csv: {debug_dir / 'fiducials_gds_auto.csv'}")
+            print(f"gds_fiducials_auto.png: {debug_dir / 'gds_fiducials_auto.png'}")
         if not args.skip_printed_gds:
             print(f"printed_from_image.gds: {printed_gds}")
             print(f"compare metrics: {compare_dir / 'metrics.csv'}")
         if args.enable_cd:
-            print(f"cd_metrics.csv: {out_dir / 'cd_metrics.csv'}")
+            print(f"cd_metrics.csv: {met_dir / 'cd_metrics.csv'}")
             print(f"cd_feature_metrics.csv: {cd_feature_csv}")
             print(f"gap_feature_metrics.csv: {gap_feature_csv}")
             print(f"excluded_measurements.csv: {excluded_measurements_csv}")
@@ -1617,43 +1631,64 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"local_gap_bias_map.csv: {local_gap_map.csv_path}")
                 print(f"local_gap_bias_map.png: {local_gap_map.png_path}")
         metric_entries = [
-            {"path": (out_dir / "edge_distance_stats.csv").name, "scope": "global"},
-            {"path": (out_dir / "local_edge_bias_map.csv").name, "scope": "per_tile"},
+            {"path": str(edge_distance_stats_path.relative_to(out_dir)), "scope": "global"},
+            {
+                "path": str((met_dir / "local_edge_bias_map.csv").relative_to(out_dir)),
+                "scope": "per_tile",
+            },
         ]
         if args.enable_cd:
             metric_entries.extend(
                 [
                     {
-                        "path": (out_dir / "cd_metrics.csv").name,
+                        "path": str((met_dir / "cd_metrics.csv").relative_to(out_dir)),
                         "scope": "mixed_global_per_feature",
                     },
-                    {"path": Path(cd_feature_csv).name, "scope": "per_feature"},
-                    {"path": Path(gap_feature_csv).name, "scope": "per_feature"},
                     {
-                        "path": (out_dir / "measurement_confidence_summary.csv").name,
+                        "path": str(Path(cd_feature_csv).relative_to(out_dir)),
+                        "scope": "per_feature",
+                    },
+                    {
+                        "path": str(Path(gap_feature_csv).relative_to(out_dir)),
+                        "scope": "per_feature",
+                    },
+                    {
+                        "path": str(confidence_summary_csv.relative_to(out_dir)),
                         "scope": "global",
                     },
                 ]
             )
             if local_cd_map is not None:
                 metric_entries.append(
-                    {"path": Path(local_cd_map.csv_path).name, "scope": "per_tile"}
+                    {
+                        "path": str(Path(local_cd_map.csv_path).relative_to(out_dir)),
+                        "scope": "per_tile",
+                    }
                 )
             if local_gap_map is not None:
                 metric_entries.append(
-                    {"path": Path(local_gap_map.csv_path).name, "scope": "per_tile"}
+                    {
+                        "path": str(Path(local_gap_map.csv_path).relative_to(out_dir)),
+                        "scope": "per_tile",
+                    }
                 )
         if not args.skip_printed_gds:
             metric_entries.extend(
                 [
-                    {"path": (compare_dir / "compare_metrics.csv").as_posix(), "scope": "global"},
-                    {"path": (compare_dir / "bias_sweep.csv").as_posix(), "scope": "global"},
                     {
-                        "path": (compare_dir / "corner_tip_metrics.csv").as_posix(),
+                        "path": str((compare_dir / "compare_metrics.csv").relative_to(out_dir)),
+                        "scope": "global",
+                    },
+                    {
+                        "path": str((compare_dir / "bias_sweep.csv").relative_to(out_dir)),
+                        "scope": "global",
+                    },
+                    {
+                        "path": str((compare_dir / "corner_tip_metrics.csv").relative_to(out_dir)),
                         "scope": "per_feature",
                     },
                     {
-                        "path": (compare_dir / "defect_report.csv").as_posix(),
+                        "path": str((compare_dir / "defect_report.csv").relative_to(out_dir)),
                         "scope": "per_feature",
                     },
                 ]

@@ -1,8 +1,8 @@
 # optgdsmet
 
-Deterministic scaffold for aligning optical microscope images to GDS layouts and extracting fabrication metrology metrics.
+Deterministic pipeline for aligning optical/SEM microscope images to GDS layouts and extracting fabrication metrology metrics.
 
-See `SPEC.md` for the full pipeline specification.
+See [SPEC.md](SPEC.md) for the full pipeline specification, metrics definitions, and output directory documentation.
 
 ## Quickstart
 
@@ -18,16 +18,18 @@ uv sync --extra dev
 uv run python -m optgdsmet --help
 ```
 
-3. Rasterize a GDS into a design mask + metadata:
+3. Run the full end-to-end pipeline (fiducials auto-detected from GDS):
 
 ```bash
-uv run python -m optgdsmet gds-rasterize \
+uv run python -m optgdsmet run \
+  --image examples/img_001.tif \
   --gds examples/design.gds \
-  --out out/design_mask.png \
-  --pixel-size-um 0.05
+  --config examples/config.yaml \
+  --out out/run1 \
+  --enable-cd
 ```
 
-4. Run end-to-end pipeline:
+Or provide explicit nominal GDS fiducial positions (must match the coordinate frame of `design.gds`):
 
 ```bash
 uv run python -m optgdsmet run \
@@ -38,9 +40,69 @@ uv run python -m optgdsmet run \
   --out out/run1
 ```
 
-This command now also writes `out/run1/gds_ingested.png` and `out/run1/gds_ingested.json` so you can verify exactly what geometry/crop the pipeline ingested from GDS.
+## Output Directory Layout
 
-5. Detect fiducials and save annotated output + CSV:
+A successful run produces four subdirectories plus three top-level summary files:
+
+```
+out/run1/
+├── debug/                          ← GDS rasterization, preprocessed images, fiducial overlays
+│   ├── gds_ingested.png
+│   ├── gds_ingested_with_fiducials.png
+│   ├── fiducials_annot.png
+│   ├── image_preprocessed.png
+│   └── image_overlay_preprocessed.png
+│
+├── registration/                   ← affine transform, residuals, warped images
+│   ├── transform.json
+│   ├── transform_full.json
+│   ├── residuals.csv
+│   ├── residuals_quiver.png
+│   ├── fiducials_px.csv
+│   ├── fiducial_geometry.csv
+│   ├── fiducials_excluded.csv
+│   ├── warped_to_gds.png
+│   └── warped_to_gds_full.png
+│
+├── metrology/                      ← edge distance, bias maps, CD/gap, GDS compare
+│   ├── warped_edges.png
+│   ├── gds_edges_overlay.png
+│   ├── edge_distance_stats.csv
+│   ├── edge_distance_map.png
+│   ├── edge_distance_signed_um.npy
+│   ├── local_edge_bias_map.csv / .png
+│   ├── printed_from_image.gds
+│   ├── compare/
+│   │   ├── compare_metrics.csv
+│   │   ├── bias_sweep.csv
+│   │   └── corner_tip_metrics.csv
+│   ├── cd_metrics.csv              ← only with --enable-cd
+│   ├── cd_feature_metrics.csv
+│   ├── gap_feature_metrics.csv
+│   ├── local_cd_bias_map.csv / .png
+│   └── local_gap_bias_map.csv / .png
+│
+├── qc/                             ← primary user-facing report
+│   ├── qc_report.html
+│   └── qc_overlay.png
+│
+├── metrics_summary.csv             ← one-row FabricationMetrics aggregate
+├── metrics_per_feature.csv
+└── metrics_metadata.json
+```
+
+## Individual Sub-commands
+
+### Rasterize a GDS
+
+```bash
+uv run python -m optgdsmet gds-rasterize \
+  --gds examples/design.gds \
+  --out out/design_mask.png \
+  --pixel-size-um 0.05
+```
+
+### Detect fiducials only
 
 ```bash
 uv run python -m optgdsmet detect-fiducials \
@@ -49,7 +111,7 @@ uv run python -m optgdsmet detect-fiducials \
   --csv out/fiducials_px.csv
 ```
 
-6. Register image coordinates to GDS coordinates:
+### Register image coordinates to GDS coordinates
 
 ```bash
 uv run python -m optgdsmet register \
@@ -59,80 +121,65 @@ uv run python -m optgdsmet register \
   --out-dir out/
 ```
 
-7. Generate QC HTML report with 4 panels:
+### Generate QC HTML report
 
 ```bash
 uv run python -m optgdsmet qc-report \
   --image examples/img_001.tif \
   --gds examples/design.gds \
-  --transform out/transform.json \
-  --out out/qc_report.html
+  --transform out/registration/transform_full.json \
+  --out out/qc/qc_report.html
 ```
 
-8. Prototype extraction of printed polygons from warped image:
+### Extract printed polygons from warped image
 
 ```bash
 uv run python -m optgdsmet extract-printed-gds \
-  --warped-image out/warped_to_gds.png \
-  --out out/printed_from_image.gds \
-  --debug out/printed_mask.png
+  --warped-image out/registration/warped_to_gds.png \
+  --out out/metrology/printed_from_image.gds \
+  --debug out/metrology/printed_mask.png
 ```
 
-9. Compare design GDS vs printed GDS:
+### Compare design GDS vs. printed GDS
 
 ```bash
 uv run python -m optgdsmet gds-compare \
   --gds-a examples/design.gds \
-  --gds-b out/printed_from_image.gds \
-  --out out/compare/
+  --gds-b out/metrology/printed_from_image.gds \
+  --out out/metrology/compare/
 ```
 
-10. Run design-guided CD metrology on warped image:
+### Run CD metrology on warped image
 
 ```bash
 uv run python -m optgdsmet measure-cd \
-  --warped-image out/warped_to_gds.png \
+  --warped-image out/registration/warped_to_gds.png \
   --gds examples/design.gds \
   --layer 1/0 \
-  --out out/cd_metrics.csv \
-  --debug out/cd_debug.png
+  --out out/metrology/cd_metrics.csv \
+  --debug out/metrology/cd_debug.png
 ```
 
 ## Robustness Flags
 
-- Logging:
-  - `--log-level DEBUG|INFO|WARNING|ERROR` on any CLI command.
-- Raster cache:
-  - `gds-rasterize --cache-dir .cache/raster` caches masks by pixel size + bbox + tag.
-- Fiducial outlier reporting:
-  - `register --excluded-out out/fiducials_excluded.csv` writes rejected marks from RANSAC.
-- Corner-fiducial detection mode (3-mark SEM pattern):
-  - `detect-fiducials --corner-mode tl_bl_br --expected-count 3 --max-detections 3 --exclude-bottom-frac 0.08`
-  - Tune `--expected-size-px` and `--min-score` (start near `100` and `0.40` for the included SEM example).
-- ECC refinement:
-  - `register --ecc-refine --gds <design.gds> --ecc-iterations 120`
-- Automated image correction:
-  - `run --auto-correct-image` and `register --auto-correct-image`
-  - Writes `image_preprocess_metadata.json` with correction stats.
-- Local fiducial refinement:
-  - `run --local-refine-fiducials` and `register --local-refine-fiducials`
-  - Writes refined fiducials to `fiducials_px_refined.csv` (run).
-- Registration model control:
-  - `--registration-model affine|similarity|auto`
-  - `auto` selects a model deterministically from correspondence quality.
-- Weighted robust refinement:
-  - `--weighted-refine`
-  - Uses fiducial quality/confidence to refine transform after initial fit.
-  - `run` also writes `fiducial_geometry.csv` (cross/box offsets, local contrast).
-- Edge-vs-GDS overlay filtering:
-  - `--edge-strength-quantile 0.70`
-  - `--edge-min-component-area-px 40`
-  - Produces `warped_edges.png` and `gds_edges_overlay.png`.
-- Local bias map in compare:
-  - `gds-compare --local-bias-tile-um 20.0` outputs `local_bias_map.csv` and `local_bias_map.png`.
+- **Logging:** `--log-level DEBUG|INFO|WARNING|ERROR` on any command.
+- **Raster cache:** `gds-rasterize --cache-dir .cache/raster` — masks cached by pixel size + bbox + tag.
+- **Corner-fiducial detection mode** (3-mark SEM pattern):
+    ```
+    detect-fiducials --corner-mode tl_bl_br --expected-count 3 --max-detections 3 --exclude-bottom-frac 0.08
+    ```
+    Tune `--expected-size-px` (try ~100) and `--min-score` (try ~0.40).
+- **ECC refinement:** `run --ecc-refine --ecc-iterations 120` (or set `ecc_refine: 1` in config).
+- **Automated image correction:** `run --auto-correct-image` — writes `debug/image_preprocess_metadata.json`.
+- **Local fiducial refinement:** `run --local-refine-fiducials` — writes `registration/fiducials_px_refined.csv`.
+- **Registration model:** `--registration-model affine|similarity|auto`.
+- **Weighted robust refinement:** `--weighted-refine` — uses fiducial quality scores.
+- **Edge filtering:** `--edge-strength-quantile 0.70 --edge-min-component-area-px 40`.
+- **Local bias map resolution:** `--local-map-tile-um 10.0`.
+- **CD confidence filtering:** `--measurement-confidence-threshold 0.45`.
 
 ## Notebooks
 
-- `notebooks/00_setup_and_quickstart.ipynb`: setup + minimal end-to-end run.
-- `notebooks/01_stage_by_stage_pipeline.ipynb`: command-by-command pipeline guide.
-- `notebooks/02_interpreting_outputs_and_tuning.ipynb`: output interpretation + robustness tuning.
+- `notebooks/00_setup_and_quickstart.ipynb` — setup + minimal end-to-end run.
+- `notebooks/01_stage_by_stage_pipeline.ipynb` — command-by-command pipeline guide.
+- `notebooks/02_interpreting_outputs_and_tuning.ipynb` — output interpretation + robustness tuning.
