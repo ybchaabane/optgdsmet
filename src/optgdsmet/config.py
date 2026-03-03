@@ -2,11 +2,72 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+
+@dataclass(frozen=True)
+class PreprocessingConfig:
+    """Configuration for the microscope image preprocessing step.
+
+    All fields are optional with defaults that match the legacy behaviour when
+    ``--auto-correct-image`` is used without a ``preprocessing`` YAML block.
+    """
+
+    # ---- Hot-pixel / dead-pixel correction ---------------------------------
+    enable_hot_pixel_correction: bool = False
+    """Replace pixels that deviate from their local neighbourhood by more than
+    ``hot_pixel_threshold_sigma`` × global standard deviation."""
+    hot_pixel_threshold_sigma: float = 7.0
+
+    # ---- Scan-stripe / raster-banding removal --------------------------------
+    enable_stripe_removal: bool = False
+    """Subtract per-row (or per-column) mean profile to suppress SEM raster
+    banding.  The global mean is added back to preserve dynamic range."""
+    stripe_axis: str = "row"
+    """Which axis to remove stripes along: ``"row"``, ``"col"``, or ``"both"``."""
+
+    # ---- Vignetting / flat-field correction ---------------------------------
+    enable_flat_field: bool = True
+    """Subtract a slowly-varying background to flatten uneven illumination."""
+    flat_field_method: str = "gaussian"
+    """Background estimation method: ``"gaussian"`` (large-sigma Gaussian blur)
+    or ``"tophat"`` (morphological white top-hat, model-free)."""
+    flat_field_sigma_px: float = 0.0
+    """Gaussian sigma for flat-field subtraction in pixels.  Zero means
+    auto-compute as ``max(8, 0.08 × min(H, W))``."""
+    tophat_radius_px: int = 64
+    """Radius of the disk structuring element used by the top-hat method."""
+
+    # ---- Denoising ----------------------------------------------------------
+    enable_denoising: bool = True
+    """Apply a spatial denoising filter after background correction."""
+    denoising_method: str = "median"
+    """Denoising algorithm: ``"median"``, ``"bilateral"``, or ``"nlm"``
+    (non-local means).  *bilateral* and *nlm* are edge-preserving and
+    preferred for CD/edge metrology."""
+    denoise_ksize: int = 3
+    """Kernel size for median blur (must be odd ≥ 3)."""
+    bilateral_d: int = 9
+    """Neighbourhood diameter for bilateral filter."""
+    bilateral_sigma_color: float = 75.0
+    """Bilateral filter colour-space sigma."""
+    bilateral_sigma_space: float = 75.0
+    """Bilateral filter coordinate-space sigma."""
+    nlm_h: float = 10.0
+    """Non-local means filter strength (``h`` parameter)."""
+
+    # ---- CLAHE --------------------------------------------------------------
+    enable_clahe: bool = True
+    """Apply CLAHE (contrast-limited adaptive histogram equalization) as the
+    final step to boost local contrast."""
+    clahe_clip_limit: float = 2.0
+    """CLAHE clip limit; higher values give stronger contrast enhancement."""
+    clahe_tile_grid_size: int = 8
+    """CLAHE tile grid size (tiles per axis)."""
 
 
 @dataclass(frozen=True)
@@ -52,6 +113,9 @@ class PipelineConfig:
     ransac_threshold_um: float = 0.5
     """Reprojection threshold for RANSAC affine fitting (µm).  Used when
     more than 3 fiducials are available; ignored for the 3-point exact solve."""
+    preprocessing: PreprocessingConfig = field(default_factory=PreprocessingConfig)
+    """Microscope image preprocessing settings.  Consumed when
+    ``--auto-correct-image`` is active."""
 
 
 def _require_key(mapping: dict[str, Any], key: str, context: str) -> Any:
@@ -148,9 +212,77 @@ def load_config(path: str | Path) -> PipelineConfig:
             thresholds_raw, threshold_key, "config.thresholds"
         )
 
+    preprocessing = _parse_preprocessing_config(raw.get("preprocessing") or {})
+
     return PipelineConfig(
         pixel_size_nm_per_px=pixel_size_nm_per_px,
         fiducial_spec=fiducial_spec,
         thresholds=thresholds,
         ransac_threshold_um=_optional_float(raw, "ransac_threshold_um", 0.5, "config"),
+        preprocessing=preprocessing,
+    )
+
+
+def _parse_preprocessing_config(raw: dict[str, Any]) -> PreprocessingConfig:
+    """Parse an optional ``preprocessing`` YAML block into a :class:`PreprocessingConfig`."""
+    ctx = "config.preprocessing"
+    _VALID_STRIPE_AXES = {"row", "col", "both"}
+    _VALID_FF_METHODS = {"gaussian", "tophat"}
+    _VALID_DENOISE_METHODS = {"median", "bilateral", "nlm"}
+
+    def _opt_bool(key: str, default: bool) -> bool:
+        if key not in raw:
+            return default
+        val = raw[key]
+        if not isinstance(val, bool):
+            raise ValueError(f"Config field must be a boolean: {ctx}.{key}")
+        return val
+
+    stripe_axis = _optional_str(raw, "stripe_axis", "row")
+    if stripe_axis not in _VALID_STRIPE_AXES:
+        raise ValueError(f"Config field must be one of {_VALID_STRIPE_AXES}: {ctx}.stripe_axis")
+
+    ff_method = _optional_str(raw, "flat_field_method", "gaussian")
+    if ff_method not in _VALID_FF_METHODS:
+        raise ValueError(
+            f"Config field must be one of {_VALID_FF_METHODS}: {ctx}.flat_field_method"
+        )
+
+    denoise_method = _optional_str(raw, "denoising_method", "median")
+    if denoise_method not in _VALID_DENOISE_METHODS:
+        raise ValueError(
+            f"Config field must be one of {_VALID_DENOISE_METHODS}: {ctx}.denoising_method"
+        )
+
+    denoise_ksize = _optional_int(raw, "denoise_ksize", 3, ctx)
+    if denoise_ksize < 3 or denoise_ksize % 2 == 0:
+        raise ValueError(f"Config field must be an odd integer >= 3: {ctx}.denoise_ksize")
+
+    tophat_radius = _optional_int(raw, "tophat_radius_px", 64, ctx)
+    if tophat_radius < 1:
+        raise ValueError(f"Config field must be >= 1: {ctx}.tophat_radius_px")
+
+    clahe_tile = _optional_int(raw, "clahe_tile_grid_size", 8, ctx)
+    if clahe_tile < 1:
+        raise ValueError(f"Config field must be >= 1: {ctx}.clahe_tile_grid_size")
+
+    return PreprocessingConfig(
+        enable_hot_pixel_correction=_opt_bool("enable_hot_pixel_correction", False),
+        hot_pixel_threshold_sigma=_optional_float(raw, "hot_pixel_threshold_sigma", 7.0, ctx),
+        enable_stripe_removal=_opt_bool("enable_stripe_removal", False),
+        stripe_axis=stripe_axis,
+        enable_flat_field=_opt_bool("enable_flat_field", True),
+        flat_field_method=ff_method,
+        flat_field_sigma_px=_optional_float(raw, "flat_field_sigma_px", 0.0, ctx),
+        tophat_radius_px=tophat_radius,
+        enable_denoising=_opt_bool("enable_denoising", True),
+        denoising_method=denoise_method,
+        denoise_ksize=denoise_ksize,
+        bilateral_d=_optional_int(raw, "bilateral_d", 9, ctx),
+        bilateral_sigma_color=_optional_float(raw, "bilateral_sigma_color", 75.0, ctx),
+        bilateral_sigma_space=_optional_float(raw, "bilateral_sigma_space", 75.0, ctx),
+        nlm_h=_optional_float(raw, "nlm_h", 10.0, ctx),
+        enable_clahe=_opt_bool("enable_clahe", True),
+        clahe_clip_limit=_optional_float(raw, "clahe_clip_limit", 2.0, ctx),
+        clahe_tile_grid_size=clahe_tile,
     )

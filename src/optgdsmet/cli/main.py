@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import json
 import logging
 from datetime import UTC, datetime
@@ -14,7 +15,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from optgdsmet import __version__ as PIPELINE_VERSION
-from optgdsmet.config import FiducialSpec, load_config
+from optgdsmet.config import FiducialSpec, PreprocessingConfig, load_config
 from optgdsmet.gds.fiducials import infer_corner_fiducials_from_gds_mask
 from optgdsmet.gds.layout import read_gds_polygons
 from optgdsmet.gds.rasterize import (
@@ -883,17 +884,14 @@ def main(argv: list[str] | None = None) -> int:
         image_overlay = image_base
         preprocess_meta: dict[str, float] = {}
         if args.auto_correct_image:
-            corr = auto_correct_microscope_image(image)
+            preprocessing_cfg = cfg.preprocessing
+            corr = auto_correct_microscope_image(image, preprocessing=preprocessing_cfg)
             image = corr.image
             preprocess_meta = corr.metadata
-            # For visual overlay quality, prefer contrast normalization without
-            # flat-field subtraction to avoid low-frequency shading artifacts.
-            overlay_corr = auto_correct_microscope_image(
-                image_base,
-                enable_flat_field=False,
-                enable_clahe=True,
-                denoise_ksize=3,
-            )
+            # For visual overlay quality, skip flat-field subtraction to avoid
+            # low-frequency shading artefacts in rendered outputs.
+            overlay_cfg = dataclasses.replace(preprocessing_cfg, enable_flat_field=False)
+            overlay_corr = auto_correct_microscope_image(image_base, preprocessing=overlay_cfg)
             image_overlay = overlay_corr.image
         preproc_path = debug_dir / "image_preprocessed.png"
         if not cv2.imwrite(str(preproc_path), image):
@@ -1738,7 +1736,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "detect-fiducials":
         image = load_microscope_image(args.image)
         if args.auto_correct_image:
-            image = auto_correct_microscope_image(image).image
+            image = auto_correct_microscope_image(image, preprocessing=PreprocessingConfig()).image
         config = FiducialSpec(
             expected_size_px=args.expected_size_px,
             search_radius_px=args.search_radius_px,
@@ -1790,15 +1788,12 @@ def main(argv: list[str] | None = None) -> int:
         image_overlay = image_base
         preprocess_meta: dict[str, float] = {}
         if args.auto_correct_image:
-            corr = auto_correct_microscope_image(image)
+            preprocessing_cfg = PreprocessingConfig()
+            corr = auto_correct_microscope_image(image, preprocessing=preprocessing_cfg)
             image = corr.image
             preprocess_meta = corr.metadata
-            overlay_corr = auto_correct_microscope_image(
-                image_base,
-                enable_flat_field=False,
-                enable_clahe=True,
-                denoise_ksize=3,
-            )
+            overlay_cfg = dataclasses.replace(preprocessing_cfg, enable_flat_field=False)
+            overlay_corr = auto_correct_microscope_image(image_base, preprocessing=overlay_cfg)
             image_overlay = overlay_corr.image
         px_table = load_fiducials_csv(args.fiducials_px)
         score_map = _load_fiducial_scores(args.fiducials_px)
