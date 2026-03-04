@@ -34,6 +34,7 @@ from optgdsmet.metrology.edge_distance import (
 )
 from optgdsmet.metrology.gds_compare import compare_gds_files
 from optgdsmet.metrology.local_maps import write_local_map_from_points, write_local_map_from_raster
+from optgdsmet.metrology.metrics import compute_metrics
 from optgdsmet.metrology.printed import extract_printed_gds_from_warped
 from optgdsmet.registration.alignment import (
     compute_bbox_from_gds_points,
@@ -49,7 +50,6 @@ from optgdsmet.registration.alignment import (
     validate_alignment,
     warp_image_to_gds,
 )
-from optgdsmet.metrology.metrics import compute_island_hole_fidelity, compute_metrics
 from optgdsmet.reports.outputs import (
     write_metrics_csv,
     write_overlay_image,
@@ -87,6 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="Run end-to-end analysis pipeline.")
     run_parser.add_argument("--image", type=Path, required=True, help="Path to microscope image.")
     run_parser.add_argument("--gds", type=Path, required=True, help="Path to GDS layout file.")
+    run_parser.add_argument(
+        "--fiducials-px",
+        type=Path,
+        required=False,
+        default=None,
+        help="Optional image-space fiducials CSV (id/x_px/y_px) to bypass auto detection.",
+    )
     run_parser.add_argument(
         "--fiducials-gds",
         type=Path,
@@ -153,6 +160,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=40,
         help="Minimum connected edge component area in pixels.",
+    )
+    run_parser.add_argument(
+        "--edge-max-design-distance-um",
+        type=float,
+        default=12.0,
+        help="Keep edges only within this distance from design boundary (<=0 disables).",
     )
     run_parser.add_argument(
         "--edge-distance-map-clip-um",
@@ -409,6 +422,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=40,
         help="Minimum connected edge component area in pixels.",
+    )
+    qc_parser.add_argument(
+        "--edge-max-design-distance-um",
+        type=float,
+        default=12.0,
+        help="Keep edges only within this distance from design boundary (<=0 disables).",
     )
 
     printed_parser = subparsers.add_parser(
@@ -742,6 +761,31 @@ def _render_image_fiducials_debug(
         raise ValueError(f"Failed to write image fiducials debug image: {out_path}")
 
 
+def _annotate_fiducial_points(
+    image: np.ndarray,
+    points_px: np.ndarray,
+    ids: list[str] | None = None,
+) -> np.ndarray:
+    """Render fiducial points and IDs without requiring bbox metadata."""
+    canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
+    points = np.asarray(points_px, dtype=np.float64)
+    for i, point in enumerate(points):
+        label = ids[i] if ids is not None and i < len(ids) else str(i)
+        center = (int(round(float(point[0]))), int(round(float(point[1]))))
+        cv2.drawMarker(canvas, center, (0, 0, 255), cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
+        cv2.putText(
+            canvas,
+            label,
+            (center[0] + 6, center[1] - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (0, 255, 0),
+            1,
+            cv2.LINE_AA,
+        )
+    return canvas
+
+
 def _expanded_bbox_with_image_footprint(
     image_shape_hw: tuple[int, int],
     transform_px_to_um: np.ndarray,
@@ -876,7 +920,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(ingested_meta, indent=2), encoding="utf-8"
         )
 
-        # 1) Detect fiducials in image
+        # 1) Detect fiducials in image (or load user-provided fiducials)
         logger.info("Step 1/6: detect fiducials")
         image_raw = load_microscope_image(args.image)
         image_base = _apply_pre_crop_bottom(image_raw, args.pre_crop_bottom_frac)
@@ -906,82 +950,122 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(preprocess_meta, indent=2),
                 encoding="utf-8",
             )
-        detect_cfg = FiducialSpec(
-            expected_size_px=cfg.fiducial_spec.expected_size_px,
-            search_radius_px=cfg.fiducial_spec.search_radius_px,
-            min_contrast=cfg.fiducial_spec.min_contrast,
-            min_score=cfg.fiducial_spec.min_score,
-            max_detections=cfg.fiducial_spec.max_detections,
-            expected_count=cfg.fiducial_spec.expected_count,
-            corner_mode=cfg.fiducial_spec.corner_mode,
-            exclude_bottom_frac=cfg.fiducial_spec.exclude_bottom_frac,
-        )
-        detections = detect_fiducials(image, config=detect_cfg)
+
         fiducials_px_csv = reg_dir / "fiducials_px.csv"
-        detection_ids: list[str] = []
-        with fiducials_px_csv.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["id", "x_px", "y_px", "score", "bbox_x", "bbox_y", "bbox_w", "bbox_h"])
-            for index, det in enumerate(detections):
-                if detect_cfg.corner_mode == "tl_bl_br" and len(detections) >= 3 and index < 3:
-                    fid_id = ["TL", "BL", "BR"][index]
-                else:
-                    fid_id = f"F{index + 1}"
-                detection_ids.append(fid_id)
-                writer.writerow(
-                    [
-                        fid_id,
-                        f"{det.x_px:.4f}",
-                        f"{det.y_px:.4f}",
-                        f"{det.score:.4f}",
-                        det.bbox_px[0],
-                        det.bbox_px[1],
-                        det.bbox_px[2],
-                        det.bbox_px[3],
-                    ]
-                )
-        geometry = extract_fiducial_geometry(image, detections, ids=detection_ids)
         geometry_csv = reg_dir / "fiducial_geometry.csv"
-        with geometry_csv.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(
-                [
-                    "id",
-                    "cross_x_px",
-                    "cross_y_px",
-                    "box_x_px",
-                    "box_y_px",
-                    "offset_x_px",
-                    "offset_y_px",
-                    "box_w_px",
-                    "box_h_px",
-                    "score",
-                    "local_contrast",
-                ]
+        detection_ids: list[str] = []
+        geometry = []
+        if args.fiducials_px is None:
+            detect_cfg = FiducialSpec(
+                expected_size_px=cfg.fiducial_spec.expected_size_px,
+                search_radius_px=cfg.fiducial_spec.search_radius_px,
+                min_contrast=cfg.fiducial_spec.min_contrast,
+                min_score=cfg.fiducial_spec.min_score,
+                max_detections=cfg.fiducial_spec.max_detections,
+                expected_count=cfg.fiducial_spec.expected_count,
+                corner_mode=cfg.fiducial_spec.corner_mode,
+                exclude_bottom_frac=cfg.fiducial_spec.exclude_bottom_frac,
             )
-            for g in geometry:
+            detections = detect_fiducials(image, config=detect_cfg)
+            with fiducials_px_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(
+                    ["id", "x_px", "y_px", "score", "bbox_x", "bbox_y", "bbox_w", "bbox_h"]
+                )
+                for index, det in enumerate(detections):
+                    if detect_cfg.corner_mode == "tl_bl_br" and len(detections) >= 3 and index < 3:
+                        fid_id = ["TL", "BL", "BR"][index]
+                    else:
+                        fid_id = f"F{index + 1}"
+                    detection_ids.append(fid_id)
+                    writer.writerow(
+                        [
+                            fid_id,
+                            f"{det.x_px:.4f}",
+                            f"{det.y_px:.4f}",
+                            f"{det.score:.4f}",
+                            det.bbox_px[0],
+                            det.bbox_px[1],
+                            det.bbox_px[2],
+                            det.bbox_px[3],
+                        ]
+                    )
+            geometry = extract_fiducial_geometry(image, detections, ids=detection_ids)
+            with geometry_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
                 writer.writerow(
                     [
-                        g.id,
-                        f"{g.cross_x_px:.6f}",
-                        f"{g.cross_y_px:.6f}",
-                        f"{g.box_x_px:.6f}",
-                        f"{g.box_y_px:.6f}",
-                        f"{g.offset_x_px:.6f}",
-                        f"{g.offset_y_px:.6f}",
-                        g.box_w_px,
-                        g.box_h_px,
-                        f"{g.score:.6f}",
-                        f"{g.local_contrast:.6f}",
+                        "id",
+                        "cross_x_px",
+                        "cross_y_px",
+                        "box_x_px",
+                        "box_y_px",
+                        "offset_x_px",
+                        "offset_y_px",
+                        "box_w_px",
+                        "box_h_px",
+                        "score",
+                        "local_contrast",
+                    ]
+                )
+                for g in geometry:
+                    writer.writerow(
+                        [
+                            g.id,
+                            f"{g.cross_x_px:.6f}",
+                            f"{g.cross_y_px:.6f}",
+                            f"{g.box_x_px:.6f}",
+                            f"{g.box_y_px:.6f}",
+                            f"{g.offset_x_px:.6f}",
+                            f"{g.offset_y_px:.6f}",
+                            g.box_w_px,
+                            g.box_h_px,
+                            f"{g.score:.6f}",
+                            f"{g.local_contrast:.6f}",
+                        ]
+                    )
+            fiducials_annot = debug_dir / "fiducials_annot.png"
+            annotated = annotate_fiducials(image, detections)
+            if not cv2.imwrite(str(fiducials_annot), annotated):
+                raise ValueError(f"Failed to write fiducial annotation image: {fiducials_annot}")
+            logger.info("Detected %d fiducials", len(detections))
+        else:
+            logger.info("Using provided image-space fiducials: %s", args.fiducials_px)
+            provided = load_fiducials_csv(args.fiducials_px)
+            detection_ids = [str(fid) for fid in provided.ids]
+            with fiducials_px_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "x_px", "y_px"])
+                for fid, point in zip(detection_ids, provided.points, strict=False):
+                    writer.writerow([fid, f"{point[0]:.4f}", f"{point[1]:.4f}"])
+
+            with geometry_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(
+                    [
+                        "id",
+                        "cross_x_px",
+                        "cross_y_px",
+                        "box_x_px",
+                        "box_y_px",
+                        "offset_x_px",
+                        "offset_y_px",
+                        "box_w_px",
+                        "box_h_px",
+                        "score",
+                        "local_contrast",
                     ]
                 )
 
-        fiducials_annot = debug_dir / "fiducials_annot.png"
-        annotated = annotate_fiducials(image, detections)
-        if not cv2.imwrite(str(fiducials_annot), annotated):
-            raise ValueError(f"Failed to write fiducial annotation image: {fiducials_annot}")
-
-        logger.info("Detected %d fiducials", len(detections))
+            fiducials_annot = debug_dir / "fiducials_annot.png"
+            annotated = _annotate_fiducial_points(
+                image=image,
+                points_px=provided.points,
+                ids=detection_ids,
+            )
+            if not cv2.imwrite(str(fiducials_annot), annotated):
+                raise ValueError(f"Failed to write fiducial annotation image: {fiducials_annot}")
+            logger.info("Loaded %d provided fiducials", provided.points.shape[0])
 
         # 2) Register to GDS
         logger.info("Step 2/6: register to GDS")
@@ -1310,10 +1394,22 @@ def main(argv: list[str] | None = None) -> int:
         edge_distance_stats_path = met_dir / "edge_distance_stats.csv"
         edge_distance_map_path = met_dir / "edge_distance_map.png"
         edge_distance_raster_path = met_dir / "edge_distance_signed_um.npy"
+        design_full_raster = rasterize_polygons_cached(
+            ingested_polys,
+            pixel_size_um=pixel_size_um,
+            bbox_um=bbox_full_um,
+            cache_dir=debug_dir / ".cache_raster",
+            cache_tag=f"{args.gds}:{bbox_full_um}:{pixel_size_um}:edge_distance",
+        )
+        edge_max_design_distance_px: float | None = None
+        if float(args.edge_max_design_distance_um) > 0.0:
+            edge_max_design_distance_px = float(args.edge_max_design_distance_um / pixel_size_um)
         warped_edges = detect_microscope_edges(
             warped_full.warped_image,
             edge_strength_quantile=args.edge_strength_quantile,
             min_component_area_px=args.edge_min_component_area_px,
+            design_mask=design_full_raster.mask,
+            max_design_distance_px=edge_max_design_distance_px,
         )
         if not cv2.imwrite(str(edges_mask_path), warped_edges):
             raise ValueError(f"Failed to write warped edge mask: {edges_mask_path}")
@@ -1326,13 +1422,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not cv2.imwrite(str(edges_overlay_path), edges_overlay):
             raise ValueError(f"Failed to write edges overlay image: {edges_overlay_path}")
-        design_full_raster = rasterize_polygons_cached(
-            ingested_polys,
-            pixel_size_um=pixel_size_um,
-            bbox_um=bbox_full_um,
-            cache_dir=debug_dir / ".cache_raster",
-            cache_tag=f"{args.gds}:{bbox_full_um}:{pixel_size_um}:edge_distance",
-        )
         edge_distance = compute_signed_edge_distance_um(
             edge_mask=warped_edges,
             design_mask=design_full_raster.mask,
@@ -1382,6 +1471,7 @@ def main(argv: list[str] | None = None) -> int:
             warped_image_path=warped_full_path,
             edge_strength_quantile=args.edge_strength_quantile,
             edge_min_component_area_px=args.edge_min_component_area_px,
+            edge_max_design_distance_um=args.edge_max_design_distance_um,
             open_browser=False,
         )
 
@@ -2054,6 +2144,7 @@ def main(argv: list[str] | None = None) -> int:
             layers=layers,
             edge_strength_quantile=args.edge_strength_quantile,
             edge_min_component_area_px=args.edge_min_component_area_px,
+            edge_max_design_distance_um=args.edge_max_design_distance_um,
             open_browser=not args.no_open,
         )
         print(f"Wrote QC report: {report_path}")

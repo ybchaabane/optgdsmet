@@ -84,8 +84,10 @@ def detect_microscope_edges(
     warped_image: np.ndarray,
     edge_strength_quantile: float = 0.70,
     min_component_area_px: int = 40,
+    design_mask: np.ndarray | None = None,
+    max_design_distance_px: float | None = None,
 ) -> np.ndarray:
-    """Detect microscope edges in warped GDS frame using adaptive Canny thresholds."""
+    """Detect microscope edges in warped GDS frame with robust multi-scale filtering."""
     gray = warped_image
     if gray.ndim == 3 and gray.shape[2] in {3, 4}:
         gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY if gray.shape[2] == 3 else cv2.COLOR_BGRA2GRAY)
@@ -94,23 +96,61 @@ def detect_microscope_edges(
     if gray.dtype != np.uint8:
         gray = np.clip(gray, 0, 255).astype(np.uint8)
 
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
-    mag = np.sqrt(gx * gx + gy * gy)
-    high = float(np.percentile(mag, 92.0))
-    if high < 1.0:
-        high = 1.0
-    low = 0.45 * high
-    edges = cv2.Canny(blurred, threshold1=low, threshold2=high, L2gradient=True)
-
     if not (0.0 < edge_strength_quantile < 1.0):
         raise ValueError("edge_strength_quantile must be in (0, 1)")
     if min_component_area_px < 1:
         raise ValueError("min_component_area_px must be >= 1")
+    if max_design_distance_px is not None and design_mask is None:
+        raise ValueError("design_mask is required when max_design_distance_px is set")
+    if max_design_distance_px is not None and max_design_distance_px <= 0.0:
+        raise ValueError("max_design_distance_px must be > 0 when provided")
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+
+    design_dist_to_boundary_px: np.ndarray | None = None
+    if design_mask is not None:
+        design = design_mask
+        if design.ndim == 3:
+            design = cv2.cvtColor(design, cv2.COLOR_BGR2GRAY if design.shape[2] == 3 else cv2.COLOR_BGRA2GRAY)
+        if design.shape != gray.shape:
+            raise ValueError("design_mask must have the same shape as warped_image")
+        design_bin = (design > 0).astype(np.uint8)
+        boundary = cv2.morphologyEx((design_bin * 255).astype(np.uint8), cv2.MORPH_GRADIENT, close_kernel)
+        if int(np.count_nonzero(boundary)) == 0:
+            eroded = cv2.erode(design_bin, close_kernel, iterations=1)
+            boundary = ((design_bin > 0) & (eroded == 0)).astype(np.uint8) * 255
+        if int(np.count_nonzero(boundary)) > 0:
+            design_dist_to_boundary_px = cv2.distanceTransform((boundary == 0).astype(np.uint8), cv2.DIST_L2, 3)
+
+    # Normalize local contrast first so one threshold policy can handle
+    # illumination gradients and flat-field drift more robustly.
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    normalized = clahe.apply(gray)
+
+    # Multi-scale Canny captures both fine and wider transitions.
+    edge_scales: tuple[tuple[int, float], ...] = ((3, 0.8), (5, 1.5))
+    edges = np.zeros_like(gray, dtype=np.uint8)
+    mag = np.zeros_like(gray, dtype=np.float32)
+    for ksize, sigma in edge_scales:
+        blurred = cv2.GaussianBlur(normalized, (ksize, ksize), sigmaX=sigma, sigmaY=sigma)
+        gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
+        scale_mag = cv2.magnitude(gx, gy)
+        mag = np.maximum(mag, scale_mag)
+        high = float(np.percentile(scale_mag, 92.0))
+        if not np.isfinite(high) or high < 1.0:
+            high = 1.0
+        low = 0.45 * high
+        scale_edges = cv2.Canny(blurred, threshold1=low, threshold2=high, L2gradient=True)
+        edges = cv2.bitwise_or(edges, scale_edges)
 
     # Keep only stronger edge responses to suppress texture-like noise.
-    edge_mag = mag[edges > 0]
+    edge_idx = edges > 0
+    edge_mag = mag[edge_idx]
+    if design_dist_to_boundary_px is not None and max_design_distance_px is not None:
+        near_design_idx = edge_idx & (design_dist_to_boundary_px <= float(max_design_distance_px))
+        near_design_mag = mag[near_design_idx]
+        if near_design_mag.size >= 16:
+            edge_mag = near_design_mag
     if edge_mag.size > 0:
         strong_thresh = float(np.quantile(edge_mag, edge_strength_quantile))
         yy, xx = np.where(edges > 0)
@@ -119,6 +159,8 @@ def detect_microscope_edges(
         filtered[yy[keep], xx[keep]] = 255
         edges = filtered
 
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, close_kernel, iterations=1)
+
     # Remove tiny fragments that are typically noise.
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats((edges > 0).astype(np.uint8), connectivity=8)
     out = np.zeros_like(edges)
@@ -126,6 +168,9 @@ def detect_microscope_edges(
         area = int(stats[i, cv2.CC_STAT_AREA])
         if area >= min_component_area_px:
             out[labels == i] = 255
+
+    if design_dist_to_boundary_px is not None and max_design_distance_px is not None:
+        out[design_dist_to_boundary_px > float(max_design_distance_px)] = 0
     return out
 
 
@@ -462,6 +507,7 @@ def generate_qc_report(
     warped_image_path: str | Path | None = None,
     edge_strength_quantile: float = 0.70,
     edge_min_component_area_px: int = 40,
+    edge_max_design_distance_um: float = 12.0,
     confidence_summary_path: str | Path | None = None,
     open_browser: bool = True,
 ) -> Path:
@@ -522,10 +568,27 @@ def generate_qc_report(
         bbox_um=meta.bbox_um,
         pixel_size_um=meta.pixel_size_um,
     )
+    design_mask = np.zeros(warped_image.shape[:2], dtype=np.uint8)
+    design_contours = _gds_polygons_to_warp_pixels(
+        polygons_um,
+        bbox_um=meta.bbox_um,
+        pixel_size_um=meta.pixel_size_um,
+    )
+    if design_contours:
+        cv2.fillPoly(design_mask, design_contours, 255)
+    max_design_distance_px: float | None = None
+    if (
+        edge_max_design_distance_um > 0.0
+        and meta.pixel_size_um > 0.0
+        and int(np.count_nonzero(design_mask)) > 0
+    ):
+        max_design_distance_px = float(edge_max_design_distance_um / meta.pixel_size_um)
     edges = detect_microscope_edges(
         warped_image,
         edge_strength_quantile=edge_strength_quantile,
         min_component_area_px=edge_min_component_area_px,
+        design_mask=design_mask if int(np.count_nonzero(design_mask)) > 0 else None,
+        max_design_distance_px=max_design_distance_px,
     )
     edge_overlay = overlay_gds_and_edges_on_warped(
         warped_image,

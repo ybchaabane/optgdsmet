@@ -29,6 +29,17 @@ uv run python -m optgdsmet run \
   --enable-cd
 ```
 
+Or provide manual/GUI-adjusted image fiducials to bypass auto detection in `run`:
+
+```bash
+uv run python -m optgdsmet run \
+  --image examples/img_001.tif \
+  --gds examples/design.gds \
+  --fiducials-px out/manual_fiducials_px.csv \
+  --config examples/config.yaml \
+  --out out/run1
+```
+
 Or provide explicit nominal GDS fiducial positions (must match the coordinate frame of `design.gds`):
 
 ```bash
@@ -160,6 +171,27 @@ uv run python -m optgdsmet measure-cd \
   --debug out/metrology/cd_debug.png
 ```
 
+## GUI Prototype (Drag/Drop + Marker Adjustment)
+
+Install GUI dependencies:
+
+```bash
+uv sync --extra gui
+```
+
+Launch:
+
+```bash
+uv run optgdsmet-gui --host 127.0.0.1 --port 8050
+```
+
+Then open `http://127.0.0.1:8050` in a browser:
+
+- Drag/drop microscope image and GDS file.
+- Click **Detect Markers**.
+- Optionally drag fiducial circles to adjust centers while using the zoom panel.
+- Click **Run Pipeline** to execute registration + metrology and preview result artifacts/metrics.
+
 ## Robustness Flags
 
 - **Logging:** `--log-level DEBUG|INFO|WARNING|ERROR` on any command.
@@ -174,7 +206,7 @@ uv run python -m optgdsmet measure-cd \
 - **Local fiducial refinement:** `run --local-refine-fiducials` — writes `registration/fiducials_px_refined.csv`.
 - **Registration model:** `--registration-model affine|similarity|auto`.
 - **Weighted robust refinement:** `--weighted-refine` — uses fiducial quality scores.
-- **Edge filtering:** `--edge-strength-quantile 0.70 --edge-min-component-area-px 40`.
+- **Edge filtering:** `--edge-strength-quantile 0.70 --edge-min-component-area-px 40 --edge-max-design-distance-um 12.0`.
 - **Local bias map resolution:** `--local-map-tile-um 10.0`.
 - **CD confidence filtering:** `--measurement-confidence-threshold 0.45`.
 

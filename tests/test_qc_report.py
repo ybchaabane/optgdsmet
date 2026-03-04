@@ -8,6 +8,7 @@ from pathlib import Path
 import cv2
 import gdstk
 import numpy as np
+import pytest
 
 from optgdsmet.reports.qc import detect_microscope_edges, generate_qc_report
 
@@ -94,3 +95,42 @@ def test_detect_microscope_edges_finds_simple_boundary() -> None:
     assert edges.shape == img.shape
     assert edges.dtype == np.uint8
     assert int(np.sum(edges > 0)) > 0
+
+
+def test_detect_microscope_edges_design_prior_suppresses_far_clutter() -> None:
+    """Design-distance gating should suppress strong edges far from design geometry."""
+    img = np.full((180, 220), 70, dtype=np.uint8)
+    cv2.rectangle(img, (65, 50), (155, 130), color=210, thickness=2)
+    cv2.line(img, (8, 10), (8, 170), color=245, thickness=3)  # unrelated high-contrast clutter
+    cv2.line(img, (18, 10), (18, 170), color=245, thickness=3)
+
+    design_mask = np.zeros_like(img, dtype=np.uint8)
+    cv2.rectangle(design_mask, (65, 50), (155, 130), color=255, thickness=-1)
+
+    edges_no_prior = detect_microscope_edges(
+        img,
+        edge_strength_quantile=0.60,
+        min_component_area_px=8,
+    )
+    edges_with_prior = detect_microscope_edges(
+        img,
+        edge_strength_quantile=0.60,
+        min_component_area_px=8,
+        design_mask=design_mask,
+        max_design_distance_px=12.0,
+    )
+
+    far_region_no_prior = int(np.sum(edges_no_prior[:, :35] > 0))
+    far_region_with_prior = int(np.sum(edges_with_prior[:, :35] > 0))
+    near_region_with_prior = int(np.sum(edges_with_prior[42:138, 58:162] > 0))
+
+    assert far_region_no_prior > 0
+    assert far_region_with_prior < max(4, far_region_no_prior // 10)
+    assert near_region_with_prior > 0
+
+
+def test_detect_microscope_edges_rejects_design_distance_without_design_mask() -> None:
+    """Distance gating args should require a design mask."""
+    img = np.full((48, 48), 120, dtype=np.uint8)
+    with pytest.raises(ValueError):
+        detect_microscope_edges(img, max_design_distance_px=10.0)
