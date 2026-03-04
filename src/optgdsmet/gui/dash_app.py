@@ -893,7 +893,7 @@ def build_app() -> Any:
     if go is None:  # pragma: no cover - optional GUI dependency
         raise RuntimeError("Plotly is required for GUI rendering. Run: uv sync --extra gui")
 
-    app = Dash(__name__, title="optgdsmet GUI Prototype")
+    app = Dash(__name__, title="optgdsmet")
     app.layout = html.Div(
         style={
             "minHeight": "100vh",
@@ -903,7 +903,7 @@ def build_app() -> Any:
             "color": "#0f172a",
         },
         children=[
-            html.H2("optgdsmet GUI Prototype", style={"marginTop": "0", "marginBottom": "6px"}),
+            html.H2("optgdsmet", style={"marginTop": "0", "marginBottom": "6px"}),
             html.Div(
                 "Upload microscope image + GDS, auto-detect fiducials, optionally drag-adjust, "
                 "then run full registration and metrology.",
