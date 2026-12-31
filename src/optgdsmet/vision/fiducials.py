@@ -281,6 +281,28 @@ def _select_three_corners(
             used.add(best_idx)
             picked.append(detections[best_idx])
 
+    # Prefer a clearly stronger same-quadrant candidate if the geometric corner
+    # target locked onto a weaker nearby peak.
+    refined: list[_Candidate] = []
+    used_refined: set[int] = set()
+    labels = ("TL", "BL", "BR")
+    for label, current in zip(labels, picked, strict=False):
+        best = current
+        for idx, det in enumerate(detections):
+            if idx in used_refined:
+                continue
+            if not quadrant_checks[label](det.x_px, det.y_px):
+                continue
+            if det.score >= best.score + 0.08:
+                best = det
+        refined.append(best)
+        for idx, det in enumerate(detections):
+            if det is best:
+                used_refined.add(idx)
+                break
+    if len(refined) == 3:
+        picked = refined
+
     if len(picked) == 3:
         # Canonicalize as TL, BL, BR in image coordinates (y down).
         arr = np.array([[d.x_px, d.y_px] for d in picked], dtype=np.float64)

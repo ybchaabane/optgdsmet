@@ -1400,11 +1400,6 @@ def build_app() -> Any:
                     exclude_bottom_frac=cfg.fiducial_spec.exclude_bottom_frac,
                 )
                 detections = detect_fiducials(image, detect_cfg)
-                if not detections:
-                    raise ValueError(
-                        "No fiducials detected. Tune fiducial_spec in config and try again."
-                    )
-
                 ids = _build_marker_ids(len(detections), detect_cfg.corner_mode)
                 detected_markers = [
                     {
@@ -1419,10 +1414,13 @@ def build_app() -> Any:
                 _cache_session_image(session_tag, image_rgb)
 
                 active_idx = 0
-                anchor = [
-                    float(detected_markers[active_idx]["x"]),
-                    float(detected_markers[active_idx]["y"]),
-                ]
+                if detected_markers:
+                    anchor = [
+                        float(detected_markers[active_idx]["x"]),
+                        float(detected_markers[active_idx]["y"]),
+                    ]
+                else:
+                    anchor = [0.5 * image_rgb.shape[1], 0.5 * image_rgb.shape[0]]
                 session_payload = {
                     "session_key": session_tag,
                     "session_dir": str(session_dir),
@@ -1430,10 +1428,16 @@ def build_app() -> Any:
                     "gds_path": str(gds_path),
                     "config_path": str(config_path),
                 }
-                status = (
-                    f"Marker status: detected {len(detected_markers)} fiducials. "
-                    "Click a marker in the full image, then drag it in the zoom panel."
-                )
+                if detected_markers:
+                    status = (
+                        f"Marker status: detected {len(detected_markers)} fiducials. "
+                        "Click a marker in the full image, then drag it in the zoom panel."
+                    )
+                else:
+                    status = (
+                        "Marker status: no fiducials detected. "
+                        "Run will use contour registration."
+                    )
                 return (
                     session_payload,
                     detected_markers,
@@ -1714,17 +1718,7 @@ def build_app() -> Any:
                 argv.append("--auto-correct-image")
 
             manual_csv: Path | None = None
-            if not skip_manual:
-                if not markers:
-                    return (
-                        no_update,
-                        True,
-                        "Pipeline status: no markers available. Click Detect Markers first.",
-                        _progress_bar_style(0.0),
-                        "0%",
-                        no_update,
-                        no_update,
-                    )
+            if not skip_manual and markers:
                 manual_csv = _write_manual_fiducials_csv(
                     Path(session["session_dir"]) / "fiducials_px_manual.csv",
                     markers,

@@ -76,7 +76,7 @@ def _select_xy_columns(fieldnames: list[str]) -> tuple[str, str]:
     return x_col, y_col
 
 
-def load_fiducials_csv(path: str | Path) -> FiducialTable:
+def load_fiducials_csv(path: str | Path, min_points: int = 3) -> FiducialTable:
     """Load fiducials CSV and normalize to (id, x, y)."""
     csv_path = Path(path)
     if not csv_path.exists():
@@ -100,8 +100,10 @@ def load_fiducials_csv(path: str | Path) -> FiducialTable:
             ids.append(str(row["id"]) if has_id and row.get("id") not in (None, "") else str(idx))
             points.append((x, y))
 
-    if len(points) < 3:
-        raise ValueError(f"Need at least 3 fiducials for affine registration. File: {csv_path}")
+    if len(points) < int(min_points):
+        raise ValueError(
+            f"Need at least {int(min_points)} fiducials for affine registration. File: {csv_path}"
+        )
 
     return FiducialTable(ids=ids, points=np.asarray(points, dtype=np.float64))
 

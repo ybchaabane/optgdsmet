@@ -12,6 +12,8 @@ See [SPEC.md](SPEC.md) for the full pipeline specification, metrics definitions,
 uv sync --extra dev
 ```
 
+Optional extras: `gui` for the Dash app, `synth` for gdsfactory-based synthetic layouts.
+
 2. Show CLI help:
 
 ```bash
@@ -50,6 +52,23 @@ uv run python -m optgdsmet run \
   --config examples/config.yaml \
   --out out/run1
 ```
+
+Generate a paired synthetic GDS plus SEM and phase-contrast images:
+
+```bash
+uv sync --extra synth
+uv run python -m optgdsmet generate-synthetic --out out/synthetic
+uv run python -m optgdsmet run \
+  --image out/synthetic/img_sem.png \
+  --gds out/synthetic/design.gds \
+  --config out/synthetic/config.yaml \
+  --out out/synthetic_run \
+  --enable-cd
+```
+
+Use `--no-fiducials` to write a layout intended for fiducial-free registration. The phase-contrast companion image is `out/synthetic/img_phase.png`.
+
+`run` uses fiducials as a coarse helper when at least three marks are available, then contour-refines the pose if the overlay improves. If fewer than three fiducials are present, registration falls back to directionality/contour matching.
 
 ## Output Directory Layout
 

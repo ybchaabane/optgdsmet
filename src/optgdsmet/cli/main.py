@@ -37,6 +37,9 @@ from optgdsmet.metrology.local_maps import write_local_map_from_points, write_lo
 from optgdsmet.metrology.metrics import compute_metrics
 from optgdsmet.metrology.printed import extract_printed_gds_from_warped
 from optgdsmet.registration.alignment import (
+    MatchedFiducials,
+    RegistrationFit,
+    ResidualSummary,
     compute_bbox_from_gds_points,
     estimate_affine_ransac,
     estimate_pixel_size_um,
@@ -50,6 +53,7 @@ from optgdsmet.registration.alignment import (
     validate_alignment,
     warp_image_to_gds,
 )
+from optgdsmet.registration.contour import register_fiducial_free
 from optgdsmet.registration.quality import measure_overlay_quality
 from optgdsmet.reports.outputs import (
     write_metrics_csv,
@@ -533,6 +537,23 @@ def build_parser() -> argparse.ArgumentParser:
     cd_parser.add_argument("--transform-json", type=Path, default=None)
     cd_parser.add_argument("--cell-name", type=str, default=None)
 
+    synth_parser = subparsers.add_parser(
+        "generate-synthetic",
+        help="Generate a synthetic GDS plus SEM and phase-contrast images.",
+    )
+    synth_parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("out/synthetic"),
+        help="Output directory for the synthetic demo assets.",
+    )
+    synth_parser.add_argument("--seed", type=int, default=7, help="Noise seed.")
+    synth_parser.add_argument(
+        "--no-fiducials",
+        action="store_true",
+        help="Omit cross-in-box fiducials so the layout can test fiducial-free registration.",
+    )
+
     subparsers.add_parser("spec", help="Print path to SPEC.md.")
     return parser
 
@@ -618,6 +639,35 @@ def _save_residual_quiver(
     ensure_parent(path)
     fig.savefig(path, dpi=150)
     plt.close(fig)
+
+
+def _empty_matched_fiducials() -> MatchedFiducials:
+    empty = np.zeros((0, 2), dtype=np.float64)
+    return MatchedFiducials(ids=[], image_px=empty, gds_um=empty.copy())
+
+
+def _fit_from_transform(transform_px_to_um: np.ndarray, rms_um: float) -> RegistrationFit:
+    empty = np.zeros((0, 2), dtype=np.float64)
+    return RegistrationFit(
+        transform_px_to_um=np.asarray(transform_px_to_um, dtype=np.float64),
+        inlier_mask=np.zeros((0,), dtype=bool),
+        residuals=ResidualSummary(
+            ids=[],
+            predicted_um=empty,
+            residuals_um=empty.copy(),
+            rms_um=float(rms_um),
+            rms_inliers_um=float(rms_um),
+        ),
+    )
+
+
+def _count_csv_rows(path: Path) -> int:
+    if not path.exists():
+        return 0
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        rows = list(reader)
+    return max(0, len(rows) - 1)
 
 
 def _load_fiducial_scores(path: Path) -> dict[str, float]:
@@ -881,6 +931,22 @@ def main(argv: list[str] | None = None) -> int:
         print("SPEC.md")
         return 0
 
+    if args.command == "generate-synthetic":
+        from optgdsmet.synth import generate_synthetic_demo
+
+        demo = generate_synthetic_demo(
+            args.out,
+            seed=int(args.seed),
+            with_fiducials=not bool(args.no_fiducials),
+        )
+        print(f"Wrote synthetic GDS: {demo.gds_path}")
+        print(f"Wrote SEM image: {demo.sem_image_path}")
+        print(f"Wrote phase-contrast image: {demo.phase_image_path}")
+        print(f"Wrote config: {demo.config_path}")
+        print(f"Wrote GDS fiducials: {demo.fiducials_gds_path}")
+        print(f"Wrote truth metadata: {demo.truth_path}")
+        return 0
+
     if args.command == "run":
         logger.info("Starting end-to-end run")
         cfg = load_config(args.config)
@@ -967,7 +1033,24 @@ def main(argv: list[str] | None = None) -> int:
         geometry_csv = reg_dir / "fiducial_geometry.csv"
         detection_ids: list[str] = []
         geometry = []
-        if args.fiducials_px is None:
+        skip_fiducial_detection = (
+            args.fiducials_px is None
+            and cfg.fiducial_spec.expected_count <= 0
+            and cfg.fiducial_spec.corner_mode == "none"
+        )
+        if skip_fiducial_detection:
+            with fiducials_px_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "x_px", "y_px"])
+            with geometry_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "cross_x_px", "cross_y_px"])
+            fiducials_annot = debug_dir / "fiducials_annot.png"
+            annotated = image.copy() if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+            if not cv2.imwrite(str(fiducials_annot), annotated):
+                raise ValueError(f"Failed to write fiducial annotation image: {fiducials_annot}")
+            logger.info("Skipping fiducial detection; contour registration will be used")
+        elif args.fiducials_px is None:
             detect_cfg = FiducialSpec(
                 expected_size_px=cfg.fiducial_spec.expected_size_px,
                 search_radius_px=cfg.fiducial_spec.search_radius_px,
@@ -978,7 +1061,9 @@ def main(argv: list[str] | None = None) -> int:
                 corner_mode=cfg.fiducial_spec.corner_mode,
                 exclude_bottom_frac=cfg.fiducial_spec.exclude_bottom_frac,
             )
-            detections = detect_fiducials(image, config=detect_cfg)
+            # Detect on the uncorrected image: CLAHE/flat-field can invent
+            # false cross-in-box peaks, especially on optical micrographs.
+            detections = detect_fiducials(image_base, config=detect_cfg)
             with fiducials_px_csv.open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(
@@ -1002,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                             det.bbox_px[3],
                         ]
                     )
-            geometry = extract_fiducial_geometry(image, detections, ids=detection_ids)
+            geometry = extract_fiducial_geometry(image_base, detections, ids=detection_ids)
             with geometry_csv.open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(
@@ -1037,7 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
                         ]
                     )
             fiducials_annot = debug_dir / "fiducials_annot.png"
-            annotated = annotate_fiducials(image, detections)
+            annotated = annotate_fiducials(image_base, detections)
             if not cv2.imwrite(str(fiducials_annot), annotated):
                 raise ValueError(f"Failed to write fiducial annotation image: {fiducials_annot}")
             logger.info("Detected %d fiducials", len(detections))
@@ -1081,128 +1166,148 @@ def main(argv: list[str] | None = None) -> int:
 
         # 2) Register to GDS
         logger.info("Step 2/6: register to GDS")
-        px_table = load_fiducials_csv(fiducials_px_csv)
-        if args.fiducials_gds is None:
-            inferred = infer_corner_fiducials_from_gds_mask(
-                ingested_raster.mask,
-                pixel_to_gds_affine=ingested_raster.pixel_to_gds_affine,
-                min_component_area_px=80,
-            )
-            fiducials_gds_csv = debug_dir / "fiducials_gds_auto.csv"
-            with fiducials_gds_csv.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(["id", "layout_x_um", "layout_y_um"])
-                for fid, point in zip(inferred.ids, inferred.points_um, strict=False):
-                    writer.writerow([fid, f"{point[0]:.6f}", f"{point[1]:.6f}"])
-            gds_auto_debug = debug_dir / "gds_fiducials_auto.png"
-            if not cv2.imwrite(str(gds_auto_debug), inferred.debug_overlay_bgr):
-                raise ValueError(f"Failed to write auto GDS fiducial debug image: {gds_auto_debug}")
-            logger.info("Auto-inferred GDS fiducials written to %s", fiducials_gds_csv)
-            gds_table = load_fiducials_csv(fiducials_gds_csv)
-        else:
-            gds_table = load_fiducials_csv(args.fiducials_gds)
-
-        frac_inside = _fraction_points_in_bbox(gds_table.points, ingested_bbox, pad_um=1.0)
-        _render_gds_debug_with_points(
-            gds_mask=ingested_raster.mask,
-            bbox_um=ingested_bbox,
-            pixel_size_um=cfg_pixel_size_um,
-            points_um=gds_table.points,
-            out_path=debug_dir / "gds_ingested_with_fiducials.png",
-        )
-        if frac_inside < 0.5:
-            raise ValueError(
-                "Most fiducials_gds points are outside ingested GDS bbox. "
-                "fiducials_gds.csv likely uses a different coordinate frame than design.gds. "
-                f"inside_fraction={frac_inside:.2f}, bbox_um={ingested_bbox}"
-            )
-        matched = match_fiducials(px_table, gds_table, method="auto", gate=0.75)
-        matched_image_px = matched.image_px
-        if args.local_refine_fiducials:
-            refine_window = max(21, int(round(1.35 * cfg.fiducial_spec.expected_size_px)))
-            matched_image_px = refine_fiducial_centers(
-                image=image,
-                initial_points_px=matched.image_px,
-                window_size_px=refine_window,
-            )
-            refined_csv = reg_dir / "fiducials_px_refined.csv"
-            with refined_csv.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(["id", "x_px", "y_px"])
-                for fid, point in zip(matched.ids, matched_image_px, strict=False):
-                    writer.writerow([fid, f"{point[0]:.6f}", f"{point[1]:.6f}"])
-
-        if args.registration_model == "auto":
-            fit, selected_model = estimate_registration_auto_model(
-                matched_image_px,
-                matched.gds_um,
-                ids=matched.ids,
-                ransac_reproj_threshold_um=cfg.ransac_threshold_um,
+        use_fiducials = _count_csv_rows(fiducials_px_csv) >= 3
+        if not use_fiducials:
+            logger.info("Fewer than 3 image fiducials; using fiducial-free contour registration")
+            matched = _empty_matched_fiducials()
+            matched_image_px = matched.image_px
+            fit = _fit_from_transform(np.eye(3, dtype=np.float64), rms_um=float("nan"))
+            selected_model = "contour"
+            _render_gds_debug_with_points(
+                gds_mask=ingested_raster.mask,
+                bbox_um=ingested_bbox,
+                pixel_size_um=cfg_pixel_size_um,
+                points_um=np.zeros((0, 2), dtype=np.float64),
+                out_path=debug_dir / "gds_ingested_with_fiducials.png",
             )
         else:
-            fit = estimate_affine_ransac(
-                matched_image_px,
-                matched.gds_um,
-                ids=matched.ids,
-                ransac_reproj_threshold_um=cfg.ransac_threshold_um,
-                model=args.registration_model,
-            )
-            selected_model = args.registration_model
-        base_fit = fit
-        if args.weighted_refine and matched_image_px.shape[0] <= 3:
-            logger.warning(
-                "Skipping --weighted-refine for %d fiducials (requires >3 for stability).",
-                matched_image_px.shape[0],
-            )
-        elif args.weighted_refine:
-            geom_map = {g.id: g for g in geometry}
-            weights = np.array(
-                [
-                    max(0.1, geom_map.get(fid, geometry[0]).score)
-                    * (0.5 + geom_map.get(fid, geometry[0]).local_contrast)
-                    if geometry
-                    else 1.0
-                    for fid in matched.ids
-                ],
-                dtype=np.float64,
-            )
-            refined_fit = refine_transform_weighted(
-                matched_image_px,
-                matched.gds_um,
-                initial_transform_px_to_um=base_fit.transform_px_to_um,
-                weights=weights,
-                model=selected_model,
-                huber_scale_um=0.6,
-                ids=matched.ids,
-            )
-            # Safety gate: reject refined transforms that mirror or diverge too far.
-            corners_before = _map_image_corners_um(
-                (image_overlay.shape[0], image_overlay.shape[1]),
-                base_fit.transform_px_to_um,
-            )
-            corners_after = _map_image_corners_um(
-                (image_overlay.shape[0], image_overlay.shape[1]),
-                refined_fit.transform_px_to_um,
-            )
-            area_before = _polygon_signed_area(corners_before)
-            area_after = _polygon_signed_area(corners_after)
-            corner_shift_um = float(np.mean(np.linalg.norm(corners_after - corners_before, axis=1)))
-            if (
-                area_before * area_after <= 0.0
-                or corner_shift_um > 25.0
-                or refined_fit.residuals.rms_um > base_fit.residuals.rms_um
-            ):
-                logger.warning(
-                    "Rejecting weighted refinement (chirality/shift/rms guard): area_before=%.3f area_after=%.3f corner_shift=%.3f um rms_before=%.4f rms_after=%.4f",
-                    area_before,
-                    area_after,
-                    corner_shift_um,
-                    base_fit.residuals.rms_um,
-                    refined_fit.residuals.rms_um,
+            px_table = load_fiducials_csv(fiducials_px_csv)
+        if use_fiducials:
+            if args.fiducials_gds is None:
+                inferred = infer_corner_fiducials_from_gds_mask(
+                    ingested_raster.mask,
+                    pixel_to_gds_affine=ingested_raster.pixel_to_gds_affine,
+                    min_component_area_px=80,
                 )
-                fit = base_fit
+                fiducials_gds_csv = debug_dir / "fiducials_gds_auto.csv"
+                with fiducials_gds_csv.open("w", encoding="utf-8", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(["id", "layout_x_um", "layout_y_um"])
+                    for fid, point in zip(inferred.ids, inferred.points_um, strict=False):
+                        writer.writerow([fid, f"{point[0]:.6f}", f"{point[1]:.6f}"])
+                gds_auto_debug = debug_dir / "gds_fiducials_auto.png"
+                if not cv2.imwrite(str(gds_auto_debug), inferred.debug_overlay_bgr):
+                    raise ValueError(
+                        f"Failed to write auto GDS fiducial debug image: {gds_auto_debug}"
+                    )
+                logger.info("Auto-inferred GDS fiducials written to %s", fiducials_gds_csv)
+                gds_table = load_fiducials_csv(fiducials_gds_csv)
             else:
-                fit = refined_fit
+                gds_table = load_fiducials_csv(args.fiducials_gds)
+
+            frac_inside = _fraction_points_in_bbox(gds_table.points, ingested_bbox, pad_um=1.0)
+            _render_gds_debug_with_points(
+                gds_mask=ingested_raster.mask,
+                bbox_um=ingested_bbox,
+                pixel_size_um=cfg_pixel_size_um,
+                points_um=gds_table.points,
+                out_path=debug_dir / "gds_ingested_with_fiducials.png",
+            )
+            if frac_inside < 0.5:
+                raise ValueError(
+                    "Most fiducials_gds points are outside ingested GDS bbox. "
+                    "fiducials_gds.csv likely uses a different coordinate frame than design.gds. "
+                    f"inside_fraction={frac_inside:.2f}, bbox_um={ingested_bbox}"
+                )
+            matched = match_fiducials(px_table, gds_table, method="auto", gate=0.75)
+            matched_image_px = matched.image_px
+            if args.local_refine_fiducials:
+                refine_window = max(21, int(round(1.35 * cfg.fiducial_spec.expected_size_px)))
+                matched_image_px = refine_fiducial_centers(
+                    image=image_base,
+                    initial_points_px=matched.image_px,
+                    window_size_px=refine_window,
+                )
+                refined_csv = reg_dir / "fiducials_px_refined.csv"
+                with refined_csv.open("w", encoding="utf-8", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(["id", "x_px", "y_px"])
+                    for fid, point in zip(matched.ids, matched_image_px, strict=False):
+                        writer.writerow([fid, f"{point[0]:.6f}", f"{point[1]:.6f}"])
+
+            if args.registration_model == "auto":
+                fit, selected_model = estimate_registration_auto_model(
+                    matched_image_px,
+                    matched.gds_um,
+                    ids=matched.ids,
+                    ransac_reproj_threshold_um=cfg.ransac_threshold_um,
+                )
+            else:
+                fit = estimate_affine_ransac(
+                    matched_image_px,
+                    matched.gds_um,
+                    ids=matched.ids,
+                    ransac_reproj_threshold_um=cfg.ransac_threshold_um,
+                    model=args.registration_model,
+                )
+                selected_model = args.registration_model
+            base_fit = fit
+            if args.weighted_refine and matched_image_px.shape[0] <= 3:
+                logger.warning(
+                    "Skipping --weighted-refine for %d fiducials (requires >3 for stability).",
+                    matched_image_px.shape[0],
+                )
+            elif args.weighted_refine:
+                geom_map = {g.id: g for g in geometry}
+                weights = np.array(
+                    [
+                        max(0.1, geom_map.get(fid, geometry[0]).score)
+                        * (0.5 + geom_map.get(fid, geometry[0]).local_contrast)
+                        if geometry
+                        else 1.0
+                        for fid in matched.ids
+                    ],
+                    dtype=np.float64,
+                )
+                refined_fit = refine_transform_weighted(
+                    matched_image_px,
+                    matched.gds_um,
+                    initial_transform_px_to_um=base_fit.transform_px_to_um,
+                    weights=weights,
+                    model=selected_model,
+                    huber_scale_um=0.6,
+                    ids=matched.ids,
+                )
+                # Safety gate: reject refined transforms that mirror or diverge too far.
+                corners_before = _map_image_corners_um(
+                    (image_overlay.shape[0], image_overlay.shape[1]),
+                    base_fit.transform_px_to_um,
+                )
+                corners_after = _map_image_corners_um(
+                    (image_overlay.shape[0], image_overlay.shape[1]),
+                    refined_fit.transform_px_to_um,
+                )
+                area_before = _polygon_signed_area(corners_before)
+                area_after = _polygon_signed_area(corners_after)
+                corner_shift_um = float(
+                    np.mean(np.linalg.norm(corners_after - corners_before, axis=1))
+                )
+                if (
+                    area_before * area_after <= 0.0
+                    or corner_shift_um > 25.0
+                    or refined_fit.residuals.rms_um > base_fit.residuals.rms_um
+                ):
+                    logger.warning(
+                        "Rejecting weighted refinement (chirality/shift/rms guard): area_before=%.3f area_after=%.3f corner_shift=%.3f um rms_before=%.4f rms_after=%.4f",
+                        area_before,
+                        area_after,
+                        corner_shift_um,
+                        base_fit.residuals.rms_um,
+                        refined_fit.residuals.rms_um,
+                    )
+                    fit = base_fit
+                else:
+                    fit = refined_fit
         logger.info("Registration model used: %s", selected_model)
         inlier_idx, outlier_idx = split_inlier_outlier_indices(fit.inlier_mask)
         logger.info("Registration inliers=%d outliers=%d", len(inlier_idx), len(outlier_idx))
@@ -1223,6 +1328,111 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         bbox_um = ingested_bbox
+
+        contour = register_fiducial_free(
+            image=image_overlay,
+            polygons=ingested_polys,
+            bbox_um=bbox_um,
+            pixel_size_um=cfg_pixel_size_um,
+            initial_transform_px_to_um=fit.transform_px_to_um if use_fiducials else None,
+        )
+        if not use_fiducials:
+            fit = _fit_from_transform(
+                contour.transform_px_to_um,
+                rms_um=float(contour.median_chamfer_px) * cfg_pixel_size_um,
+            )
+            selected_model = contour.method
+            logger.info(
+                "Contour registration score=%.4f median_chamfer=%.3f px",
+                contour.score,
+                contour.median_chamfer_px,
+            )
+        else:
+            design_contour_raster = rasterize_polygons_cached(
+                ingested_polys,
+                pixel_size_um=cfg_pixel_size_um,
+                bbox_um=bbox_um,
+                cache_dir=debug_dir / ".cache_raster",
+                cache_tag=f"{args.gds}:{bbox_um}:{cfg_pixel_size_um}:contour_refine",
+            )
+            warped_fid = warp_image_to_gds(
+                image_overlay,
+                fit.transform_px_to_um,
+                bbox_um=bbox_um,
+                pixel_size_um=cfg_pixel_size_um,
+            )
+            warped_contour = warp_image_to_gds(
+                image_overlay,
+                contour.transform_px_to_um,
+                bbox_um=bbox_um,
+                pixel_size_um=cfg_pixel_size_um,
+            )
+            fid_quality = measure_overlay_quality(
+                warped_fid.warped_image, design_contour_raster.mask, cfg_pixel_size_um
+            )
+            contour_quality = measure_overlay_quality(
+                warped_contour.warped_image, design_contour_raster.mask, cfg_pixel_size_um
+            )
+            best_transform = fit.transform_px_to_um
+            best_median = fid_quality.median_edge_residual_um
+            best_model = selected_model
+            if (
+                np.isfinite(contour_quality.median_edge_residual_um)
+                and (
+                    not np.isfinite(best_median)
+                    or contour_quality.median_edge_residual_um <= best_median + 1e-6
+                )
+            ):
+                best_transform = contour.transform_px_to_um
+                best_median = contour_quality.median_edge_residual_um
+                best_model = f"{selected_model}+contour"
+
+            if (not np.isfinite(best_median)) or best_median > 0.25:
+                standalone = register_fiducial_free(
+                    image=image_overlay,
+                    polygons=ingested_polys,
+                    bbox_um=bbox_um,
+                    pixel_size_um=cfg_pixel_size_um,
+                    initial_transform_px_to_um=None,
+                )
+                warped_standalone = warp_image_to_gds(
+                    image_overlay,
+                    standalone.transform_px_to_um,
+                    bbox_um=bbox_um,
+                    pixel_size_um=cfg_pixel_size_um,
+                )
+                standalone_quality = measure_overlay_quality(
+                    warped_standalone.warped_image,
+                    design_contour_raster.mask,
+                    cfg_pixel_size_um,
+                )
+                if np.isfinite(standalone_quality.median_edge_residual_um) and (
+                    not np.isfinite(best_median)
+                    or standalone_quality.median_edge_residual_um <= best_median + 1e-6
+                ):
+                    best_transform = standalone.transform_px_to_um
+                    best_median = standalone_quality.median_edge_residual_um
+                    best_model = "contour"
+
+            if best_model != selected_model:
+                logger.info(
+                    "Contour registration accepted: median overlay %.4f -> %.4f µm (%s)",
+                    fid_quality.median_edge_residual_um,
+                    best_median,
+                    best_model,
+                )
+                fit = fit.__class__(
+                    transform_px_to_um=best_transform,
+                    inlier_mask=fit.inlier_mask,
+                    residuals=fit.residuals,
+                )
+                selected_model = best_model
+            else:
+                logger.info(
+                    "Contour refinement rejected: median overlay %.4f µm vs fiducial %.4f µm",
+                    contour_quality.median_edge_residual_um,
+                    fid_quality.median_edge_residual_um,
+                )
 
         pixel_size_um = estimate_pixel_size_um(fit.transform_px_to_um)
         logger.info(
@@ -1313,7 +1523,8 @@ def main(argv: list[str] | None = None) -> int:
                 gds_fiducials_um=matched.gds_um,
             )
             improved = (
-                np.isfinite(ecc_quality.median_edge_residual_um)
+                np.isfinite(ecc_cc)
+                and np.isfinite(ecc_quality.median_edge_residual_um)
                 and (
                     not np.isfinite(overlay_quality.median_edge_residual_um)
                     or ecc_quality.median_edge_residual_um
@@ -1525,13 +1736,14 @@ def main(argv: list[str] | None = None) -> int:
             title="Local Signed Edge Bias (um)",
         )
 
-        _save_residual_quiver(
-            residual_plot_path,
-            nominal_um=matched.gds_um,
-            residual_um=fit.residuals.residuals_um,
-            inlier_mask=fit.inlier_mask,
-            rms_um=fit.residuals.rms_um,
-        )
+        if matched.gds_um.shape[0] > 0:
+            _save_residual_quiver(
+                residual_plot_path,
+                nominal_um=matched.gds_um,
+                residual_um=fit.residuals.residuals_um,
+                inlier_mask=fit.inlier_mask,
+                rms_um=fit.residuals.rms_um,
+            )
 
         # 3) QC report
         logger.info("Step 3/6: generate QC report")
