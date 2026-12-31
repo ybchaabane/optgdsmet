@@ -1,7 +1,7 @@
 {
   "schema": "optgdsmet.handoff.v1",
   "pipeline_version": "0.1.0",
-  "generated_utc": "2026-12-31T22:43:29.800302+00:00",
+  "generated_utc": "2026-12-31T23:57:48.425327+00:00",
   "loop_role": "compare_design_to_fabrication",
   "inputs": {
     "image": "laboratory SEM image (not redistributed)",
@@ -41,8 +41,8 @@
     "xor_area_um2": "461.653125",
     "iou": "0.585188",
     "dice": "0.738320",
-    "corner_rounding_proxy_mean_um": "nan",
-    "corner_rounding_proxy_nm": "nan",
+    "corner_rounding_proxy_mean_um": "0.438910",
+    "corner_rounding_proxy_nm": "438.909655",
     "island_count": "91",
     "island_present_count": "67",
     "island_mean_overlap_ratio": "0.619847",

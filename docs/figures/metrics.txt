@@ -7,3 +7,4 @@ Numbers below are copied from the pipeline runs used to build `docs/figures`.
 - Synthetic SEM: overlay 0.000 µm, device IoU 0.388, CD bias median -1.366 µm
 - Synthetic phase-contrast: overlay 0.000 µm, device IoU 0.411, CD bias median -2.773 µm
 - Synthetic SEM, no fiducials: overlay 0.000 µm, device IoU 0.388, CD bias median -0.903 µm
+- Synthetic overlay medians of 0.000 µm are production scores after contour refinement. They are not independent registration checks.

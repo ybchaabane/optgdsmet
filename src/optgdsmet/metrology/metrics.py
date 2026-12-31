@@ -330,6 +330,10 @@ def compute_metrics(
         xor_area = float(gds_compare_result.xor_area_um2)
         iou_val = float(gds_compare_result.iou)
         dice_val = float(gds_compare_result.dice)
+        corner_proxy_mean = float(gds_compare_result.corner_rounding_proxy_mean_um)
+        corner_proxy_nm = (
+            corner_proxy_mean * 1000.0 if np.isfinite(corner_proxy_mean) else float("nan")
+        )
 
     # ── Island / hole fidelity ────────────────────────────────────────────
     island_hole: list[IslandHoleFidelity] = []

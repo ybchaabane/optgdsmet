@@ -226,6 +226,10 @@ def write_metrics_note() -> None:
             f"device IoU {_fmt(metrics['iou'])}, "
             f"CD bias median {_fmt(metrics['cd_bias_median_um'])} µm"
         )
+    lines.append(
+        "- Synthetic overlay medians of 0.000 µm are production scores after contour refinement. "
+        "They are not independent registration checks."
+    )
     (FIGURES / "metrics.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

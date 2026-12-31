@@ -37,6 +37,7 @@ class GdsCompareResult:
     bias_sweep_csv: Path
     corner_tip_metrics_csv: Path | None
     corner_tip_debug_plot: Path | None
+    corner_rounding_proxy_mean_um: float
     defect_report_csv: Path | None
     defect_debug_plot: Path | None
     local_bias_csv: Path | None
@@ -294,9 +295,9 @@ def _write_corner_tip_outputs(
     out_dir: Path,
     geom_design: Polygon | MultiPolygon,
     geom_printed: Polygon | MultiPolygon,
-) -> tuple[Path | None, Path | None]:
+) -> tuple[Path | None, Path | None, float]:
     if geom_design.is_empty or geom_printed.is_empty:
-        return None, None
+        return None, None, float("nan")
     corner_rows, line_end_rows, summary = _compute_corner_tip_metrics(geom_design, geom_printed)
 
     csv_path = out_dir / "corner_tip_metrics.csv"
@@ -377,7 +378,7 @@ def _write_corner_tip_outputs(
     fig.tight_layout()
     fig.savefig(plot_path, dpi=150)
     plt.close(fig)
-    return csv_path, plot_path
+    return csv_path, plot_path, float(summary["corner_rounding_proxy_mean_um"])
 
 
 def _write_defect_outputs(
@@ -576,7 +577,7 @@ def compare_gds_files(
 
     local_csv: Path | None = None
     local_plot: Path | None = None
-    corner_tip_csv, corner_tip_plot = _write_corner_tip_outputs(
+    corner_tip_csv, corner_tip_plot, corner_rounding_proxy_mean_um = _write_corner_tip_outputs(
         out_path, geom_design=geom_a, geom_printed=geom_b
     )
     defect_csv, defect_plot = _write_defect_outputs(
@@ -691,6 +692,7 @@ def compare_gds_files(
         bias_sweep_csv=bias_sweep_csv,
         corner_tip_metrics_csv=corner_tip_csv,
         corner_tip_debug_plot=corner_tip_plot,
+        corner_rounding_proxy_mean_um=float(corner_rounding_proxy_mean_um),
         defect_report_csv=defect_csv,
         defect_debug_plot=defect_plot,
         local_bias_csv=local_csv,

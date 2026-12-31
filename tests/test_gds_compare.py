@@ -9,6 +9,7 @@ import numpy as np
 from shapely.geometry import box
 
 from optgdsmet.metrology.gds_compare import compare_gds_files
+from optgdsmet.metrology.metrics import compute_metrics
 
 
 def _write_single_polygon_gds(path: Path, points: np.ndarray, layer: int = 1) -> None:
@@ -67,3 +68,16 @@ def test_gds_compare_recovers_buffer_bias_within_step(tmp_path: Path) -> None:
     assert (out_dir / "xor_vs_bias.png").exists()
     assert 0.0 <= result.iou <= 1.0
     assert 0.0 <= result.dice <= 1.0
+    assert np.isfinite(result.corner_rounding_proxy_mean_um)
+
+    design_mask = np.zeros((80, 100), dtype=np.uint8)
+    design_mask[10:70, 10:90] = 255
+    metrics = compute_metrics(
+        warped_image=design_mask,
+        design_mask=design_mask,
+        pixel_size_um=0.1,
+        bbox_um=(0.0, 0.0, 10.0, 8.0),
+        gds_compare_result=result,
+    )
+    assert metrics.corner_rounding_proxy_mean_um == result.corner_rounding_proxy_mean_um
+    assert metrics.corner_rounding_proxy_nm == result.corner_rounding_proxy_mean_um * 1000.0

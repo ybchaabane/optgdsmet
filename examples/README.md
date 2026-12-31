@@ -38,18 +38,22 @@ uv run optgdsmet run \
 Regenerate the synthetic files with:
 
 ```bash
-uv sync --extra synth
+uv sync --extra dev --extra synth
 uv run optgdsmet generate-synthetic --out examples/synthetic --seed 7
 ```
 
 A successful run writes `loop_handoff.json` for the next loop stage.
 
-Fiducial CSV columns, when you supply marks yourself:
+`--fiducials-gds` expects nominal layout centers:
+
+- `id`
+- `layout_x_um`
+- `layout_y_um`
+
+`--fiducials-px` expects image detections:
 
 - `id`
 - `image_x_px`
 - `image_y_px`
-- `layout_x_um`
-- `layout_y_um`
 
 The experimental figures in `docs/figures` and `docs/reports` come from laboratory SEM and optical images. Those raw files are not part of this public example.

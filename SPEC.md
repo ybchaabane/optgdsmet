@@ -476,7 +476,7 @@ src/optgdsmet/
 
 **Registration quality** (`registration/transform.json`, `loop_handoff.json`):
 
-- `overlay_median_edge_residual_um` — median distance from detected image edges to the design boundary after warp. This is the primary alignment metric. Units: µm. On the experimental SEM run it is 0.137 µm. On the public synthetic SEM demo it is 0.000 µm.
+- `overlay_median_edge_residual_um` — median distance from detected image edges to the design boundary after warp. This is the primary alignment metric. Units: µm. On the experimental SEM run it is 0.137 µm. On the public synthetic SEM demo it is 0.000 µm. That synthetic median is not an independent registration check after contour refinement.
 - `overlay_p95_edge_residual_um` — 95th-percentile overlay residual. SEM edge bloom can keep this higher than the median.
 - `triangle_scale_ratio` / `triangle_angle_error_deg` — consistency of the three-fiducial triangle after the fit.
 - `rms_um` — RMS of fiducial residuals. A 3-point affine can drive this near zero even when the overlay is imperfect, so do not use it alone.

@@ -22,8 +22,8 @@ global_best_fit_bias_nm,50.000000
 xor_area_um2,437.128750
 iou,0.609867
 dice,0.757661
-corner_rounding_proxy_mean_um,nan
-corner_rounding_proxy_nm,nan
+corner_rounding_proxy_mean_um,0.442199
+corner_rounding_proxy_nm,442.199334
 island_count,92
 island_present_count,89
 island_mean_overlap_ratio,0.950700

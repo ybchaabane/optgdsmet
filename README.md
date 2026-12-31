@@ -25,7 +25,7 @@ The top row is experimental: laboratory SEM and optical images of a fabricated f
 
 Overlay residual is the alignment score. Device IoU measures print fidelity, not alignment. Fiducials stay in the run as control measurements and are left out of these collective scores. Review images carry a scale bar, a color key, and the main metrics under the field of view.
 
-On the synthetic freeform demo, alignment is tight and the extracted printed mask fills narrow gaps, so IoU and CD sit lower than on the experimental runs. Use overlay residual to judge registration. Representative report subsets are in [docs/reports](docs/reports/README.md).
+On the synthetic freeform demo, the extracted printed mask fills narrow gaps, so IoU and CD sit lower than on the experimental runs. Overlay residual is the production alignment score. After contour refinement it is not an independent registration check, and the synthetic median can read 0.000 µm. Independent synthetic pose error is in [docs/validation](docs/validation/README.md). Representative report subsets are in [docs/reports](docs/reports/README.md).
 
 ## What it does
 

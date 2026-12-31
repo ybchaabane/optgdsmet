@@ -1629,6 +1629,7 @@ def main(argv: list[str] | None = None) -> int:
                 pixel_size_um,
                 image_fiducials_um=points_apply_transform(matched_image_px, refined_transform),
                 gds_fiducials_um=matched.gds_um,
+                exclusion_mask=exclusion_mask,
             )
             improved = (
                 np.isfinite(ecc_cc)

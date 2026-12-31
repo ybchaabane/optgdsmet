@@ -5,7 +5,7 @@ Bug reports and focused pull requests are welcome. Use the general issue templat
 ## Setup
 
 ```bash
-uv sync --extra dev --extra gui
+uv sync --extra dev --extra gui --extra synth
 uv run pytest
 ```
 

@@ -4,6 +4,9 @@
 
 - Add a synthetic validation suite with pose, unused-landmark, and held-out contour checks, plus documented sweeps, repeatability, and degraded cases.
 - Record pipeline device IoU and edge bias on every validation case, run CD on the nominal cases, and add bounded checks for pixel calibration, registration, segmentation, edge localization, noise, and rasterization.
+- Copy `corner_rounding_proxy_mean_um` from GDS compare into `metrics_summary.csv` and `loop_handoff.json`.
+- Score ECC overlay with the same fiducial exclusion used before refinement.
+- Install the synth extra in CI, and document that a synthetic overlay median of 0.000 µm is not an independent registration check.
 
 ## 0.1.0 — 2026-12-31
 
