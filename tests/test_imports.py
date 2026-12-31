@@ -14,6 +14,7 @@ MODULES = [
     "optgdsmet.vision.microscope",
     "optgdsmet.vision.fiducials",
     "optgdsmet.vision.synthetic",
+    "optgdsmet.pipeline",
     "optgdsmet.registration.alignment",
     "optgdsmet.registration.quality",
     "optgdsmet.metrology.metrics",
