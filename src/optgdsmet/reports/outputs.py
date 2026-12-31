@@ -12,7 +12,7 @@ import numpy as np
 
 from optgdsmet.geometry.frame import GdsFrame
 from optgdsmet.metrology.metrics import FabricationMetrics, IslandHoleFidelity
-
+from optgdsmet.reports.annotate import append_review_footer, display_pixel_size_um, format_metric
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -156,14 +156,16 @@ def write_overlay_image(
     feature_measurements: list | None = None,
     tolerance_um: float = 0.05,
     max_side_px: int = 1400,
+    overlay_median_um: float | None = None,
+    iou: float | None = None,
+    cd_bias_median_um: float | None = None,
 ) -> None:
     """Write a colour QC overlay of GDS contours on the warped SEM image.
 
     GDS polygon outlines are drawn colour-coded:
-    - Cyan  : within ``tolerance_um``
-    - Green : measured CD is within +/- ``tolerance_um`` (requires
-              ``feature_measurements``; falls back to cyan when unavailable)
-    - Orange: outside tolerance
+    - Yellow: no CD measurement for that polygon
+    - Green : measured CD is within +/- ``tolerance_um``
+    - Orange: measured CD is outside ``tolerance_um``
 
     Parameters
     ----------
@@ -228,6 +230,7 @@ def write_overlay_image(
         )
 
     height, width = canvas.shape[:2]
+    display_pixel_um = float(pixel_size_um)
     longest = max(height, width)
     if max_side_px > 0 and longest > max_side_px:
         scale = float(max_side_px) / float(longest)
@@ -236,6 +239,31 @@ def write_overlay_image(
             (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
             interpolation=cv2.INTER_AREA,
         )
+        display_pixel_um = display_pixel_size_um(pixel_size_um, width, canvas.shape[1])
+
+    if has_cd:
+        legend = [
+            (color_default, "no CD"),
+            (color_pass, "CD within tol"),
+            (color_fail, "CD outside tol"),
+        ]
+    else:
+        legend = [(color_default, "design contour")]
+    metrics = [
+        line
+        for line in (
+            format_metric("overlay", overlay_median_um, "um"),
+            format_metric("IoU", iou),
+            format_metric("CD bias", cd_bias_median_um, "um"),
+        )
+        if line is not None
+    ]
+    canvas = append_review_footer(
+        canvas,
+        pixel_size_um=display_pixel_um,
+        legend=legend,
+        metrics=metrics,
+    )
 
     if not cv2.imwrite(str(path), canvas):
         raise ValueError(f"Failed to write overlay image: {path}")

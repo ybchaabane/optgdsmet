@@ -96,6 +96,17 @@ def write_loop_handoff(
         "printed_mask": _existing(out_dir / "metrology" / "printed_mask.png"),
         "metrics_summary": _existing(out_dir / "metrics_summary.csv"),
         "metrics_per_feature": _existing(out_dir / "metrics_per_feature.csv"),
+        "fab_rules_summary": _existing(
+            out_dir / "metrology" / "fab_rules" / "fab_rules_summary.csv"
+        ),
+        "fab_rules_samples": _existing(
+            out_dir / "metrology" / "fab_rules" / "fab_rules_samples.csv"
+        ),
+        "fiducial_controls": _existing(
+            out_dir / "metrology" / "fab_rules" / "fiducial_controls.csv"
+        ),
+        "fiducial_cd_metrics": _existing(out_dir / "metrology" / "fiducial_cd_metrics.csv"),
+        "fiducial_gap_metrics": _existing(out_dir / "metrology" / "fiducial_gap_metrics.csv"),
         "transform": _existing(transform_path),
         "geometry_bitmap": _existing(out_dir / "simulation" / "geometry_bitmap.png"),
     }

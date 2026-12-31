@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-
 # ── sub-pixel helpers ────────────────────────────────────────────────────────
 
 
@@ -31,6 +30,15 @@ class InferredGDSFiducials:
     points_px: np.ndarray
     points_um: np.ndarray
     debug_overlay_bgr: np.ndarray
+
+
+@dataclass(frozen=True)
+class FiducialRegions:
+    """Fiducial crop boxes and the matching exclusion mask."""
+
+    ids: list[str]
+    boxes_px: list[tuple[int, int, int, int]]
+    exclusion_mask: np.ndarray
 
 
 def _px_to_um(points_px: np.ndarray, pixel_to_gds_affine: np.ndarray) -> np.ndarray:
@@ -264,3 +272,123 @@ def infer_corner_fiducials_from_gds_mask(
     return InferredGDSFiducials(
         ids=ids, points_px=points_px, points_um=points_um, debug_overlay_bgr=debug
     )
+
+
+def find_fiducial_regions(
+    mask: np.ndarray,
+    pixel_to_gds_affine: np.ndarray,
+    pad_px: int = 12,
+) -> FiducialRegions | None:
+    """Find padded crop boxes around inferred corner fiducials.
+
+    Returns ``None`` when the layout has no usable corner marks. The exclusion
+    mask is 1 inside each padded box and 0 elsewhere.
+    """
+    try:
+        inferred = infer_corner_fiducials_from_gds_mask(
+            mask,
+            pixel_to_gds_affine=pixel_to_gds_affine,
+        )
+    except ValueError:
+        return None
+
+    binary = (np.asarray(mask) > 0).astype(np.uint8)
+    height, width = binary.shape
+    n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    exclusion = np.zeros((height, width), dtype=np.uint8)
+    boxes: list[tuple[int, int, int, int]] = []
+    for cx, cy in inferred.points_px:
+        nearest = -1
+        nearest_dist = float("inf")
+        for label_idx in range(1, n_labels):
+            dist = float(np.hypot(centroids[label_idx, 0] - cx, centroids[label_idx, 1] - cy))
+            if dist < nearest_dist:
+                nearest_dist = dist
+                nearest = label_idx
+        if nearest < 0:
+            continue
+        span = max(
+            int(stats[nearest, cv2.CC_STAT_WIDTH]),
+            int(stats[nearest, cv2.CC_STAT_HEIGHT]),
+            16,
+        )
+        x0 = width
+        y0 = height
+        x1 = 0
+        y1 = 0
+        found = False
+        for label_idx in range(1, n_labels):
+            dist = float(np.hypot(centroids[label_idx, 0] - cx, centroids[label_idx, 1] - cy))
+            if dist > 0.85 * span:
+                continue
+            x = int(stats[label_idx, cv2.CC_STAT_LEFT])
+            y = int(stats[label_idx, cv2.CC_STAT_TOP])
+            bw = int(stats[label_idx, cv2.CC_STAT_WIDTH])
+            bh = int(stats[label_idx, cv2.CC_STAT_HEIGHT])
+            x0 = min(x0, x)
+            y0 = min(y0, y)
+            x1 = max(x1, x + bw)
+            y1 = max(y1, y + bh)
+            found = True
+        if not found:
+            continue
+        x0 = max(0, x0 - pad_px)
+        y0 = max(0, y0 - pad_px)
+        x1 = min(width, x1 + pad_px)
+        y1 = min(height, y1 + pad_px)
+        boxes.append((x0, y0, x1 - x0, y1 - y0))
+        exclusion[y0:y1, x0:x1] = 1
+    if len(boxes) != 3:
+        return None
+    return FiducialRegions(ids=list(inferred.ids), boxes_px=boxes, exclusion_mask=exclusion)
+
+
+def apply_exclusion_mask(mask: np.ndarray, exclusion_mask: np.ndarray | None) -> np.ndarray:
+    """Zero pixels that fall inside an exclusion mask."""
+    out = np.asarray(mask).copy()
+    if exclusion_mask is None:
+        return out
+    if out.shape[:2] != exclusion_mask.shape:
+        raise ValueError("exclusion_mask shape must match mask")
+    out[exclusion_mask > 0] = 0
+    return out
+
+
+def point_in_exclusion(
+    point_um: tuple[float, float],
+    exclusion_mask: np.ndarray,
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+) -> bool:
+    """Return True when a GDS point falls inside a fiducial exclusion box."""
+    xmin, _, _, ymax = bbox_um
+    col = int(np.floor((float(point_um[0]) - xmin) / pixel_size_um))
+    row = int(np.floor((ymax - float(point_um[1])) / pixel_size_um))
+    if row < 0 or col < 0 or row >= exclusion_mask.shape[0] or col >= exclusion_mask.shape[1]:
+        return False
+    return bool(exclusion_mask[row, col] > 0)
+
+
+def gap_touches_exclusion(
+    center_a_um: tuple[float, float] | None,
+    center_b_um: tuple[float, float] | None,
+    exclusion_mask: np.ndarray,
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+) -> bool:
+    """Return True when a gap belongs to a fiducial control rather than the device."""
+    if center_a_um is not None and point_in_exclusion(
+        center_a_um, exclusion_mask, bbox_um, pixel_size_um
+    ):
+        return True
+    if center_b_um is not None and point_in_exclusion(
+        center_b_um, exclusion_mask, bbox_um, pixel_size_um
+    ):
+        return True
+    if center_a_um is None or center_b_um is None:
+        return False
+    midpoint = (
+        0.5 * (float(center_a_um[0]) + float(center_b_um[0])),
+        0.5 * (float(center_a_um[1]) + float(center_b_um[1])),
+    )
+    return point_in_exclusion(midpoint, exclusion_mask, bbox_um, pixel_size_um)

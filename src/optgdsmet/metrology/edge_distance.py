@@ -45,6 +45,7 @@ def compute_signed_edge_distance_um(
     edge_mask: np.ndarray,
     design_mask: np.ndarray,
     pixel_size_um: float,
+    exclusion_mask: np.ndarray | None = None,
 ) -> EdgeDistanceResult:
     """Compute signed nearest distance from edge pixels to design boundary.
 
@@ -66,7 +67,12 @@ def compute_signed_edge_distance_um(
     signed_px = dist_outside_px - dist_inside_px
     signed_um = signed_px.astype(np.float32) * float(pixel_size_um)
 
-    edge_values = signed_um[edge > 0]
+    edge_keep = edge > 0
+    if exclusion_mask is not None:
+        if exclusion_mask.shape != edge.shape:
+            raise ValueError("exclusion_mask and edge_mask must have the same shape")
+        edge_keep &= exclusion_mask == 0
+    edge_values = signed_um[edge_keep]
     if edge_values.size == 0:
         summary = EdgeDistanceSummary(
             count=0,

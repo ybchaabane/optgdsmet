@@ -94,6 +94,7 @@ def measure_overlay_quality(
     gds_fiducials_um: np.ndarray | None = None,
     max_design_distance_um: float = 2.0,
     edges: np.ndarray | None = None,
+    exclusion_mask: np.ndarray | None = None,
 ) -> OverlayQuality:
     """Measure how closely warped image edges follow the design boundary."""
     if pixel_size_um <= 0:
@@ -123,7 +124,12 @@ def measure_overlay_quality(
         edge_mask = np.asarray(edges)
         if edge_mask.shape[:2] != gray.shape:
             raise ValueError("edges must match warped image shape")
-    edge_vals = dist_to_boundary_px[edge_mask > 0] * float(pixel_size_um)
+    edge_keep = edge_mask > 0
+    if exclusion_mask is not None:
+        if exclusion_mask.shape != gray.shape:
+            raise ValueError("exclusion_mask must match warped image shape")
+        edge_keep &= exclusion_mask == 0
+    edge_vals = dist_to_boundary_px[edge_keep] * float(pixel_size_um)
     if edge_vals.size == 0:
         median = float("nan")
         p95 = float("nan")

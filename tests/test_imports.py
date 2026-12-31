@@ -20,9 +20,11 @@ MODULES = [
     "optgdsmet.registration.contour",
     "optgdsmet.registration.quality",
     "optgdsmet.metrology.metrics",
+    "optgdsmet.metrology.fab_rules",
     "optgdsmet.metrology.gds_compare",
     "optgdsmet.metrology.edge_cd",
     "optgdsmet.metrology.printed",
+    "optgdsmet.reports.annotate",
     "optgdsmet.reports.outputs",
     "optgdsmet.reports.qc",
 ]

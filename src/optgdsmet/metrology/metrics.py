@@ -76,6 +76,31 @@ class FabricationMetrics:
     hole_mean_overlap_ratio: float = float("nan")
     hole_mean_centroid_shift_um: float = float("nan")
 
+    # ── Fab rules: thickness, gap, radius, area ───────────────────────────
+    design_min_thickness_um: float = float("nan")
+    design_p5_thickness_um: float = float("nan")
+    design_min_gap_um: float = float("nan")
+    design_p5_gap_um: float = float("nan")
+    design_min_radius_um: float = float("nan")
+    design_min_radius_abs_um: float = float("nan")
+    design_min_area_um2: float = float("nan")
+    design_min_hole_area_um2: float = float("nan")
+    print_min_thickness_um: float = float("nan")
+    print_p5_thickness_um: float = float("nan")
+    print_min_gap_um: float = float("nan")
+    print_p5_gap_um: float = float("nan")
+    print_min_radius_um: float = float("nan")
+    print_min_radius_abs_um: float = float("nan")
+    print_min_area_um2: float = float("nan")
+    print_min_hole_area_um2: float = float("nan")
+    min_thickness_delta_um: float = float("nan")
+    min_gap_delta_um: float = float("nan")
+    min_radius_delta_um: float = float("nan")
+    fiducial_iou: float = float("nan")
+    fiducial_min_thickness_um: float = float("nan")
+    fiducial_overlay_median_um: float = float("nan")
+    iou_with_fiducials: float = float("nan")
+
     # ── Per-feature detail lists ──────────────────────────────────────────
     island_hole_details: list[IslandHoleFidelity] = field(default_factory=list)
 
@@ -209,6 +234,7 @@ def compute_metrics(
     gap_measurements: list | None = None,
     gds_compare_result=None,
     edge_distance_summary=None,
+    fab_rules=None,
     max_island_area_um2: float = 2.0,
 ) -> FabricationMetrics:
     """Assemble a :class:`FabricationMetrics` from pre-computed sub-results.
@@ -236,6 +262,8 @@ def compute_metrics(
         List of :class:`~optgdsmet.metrology.edge_cd.GapMeasurement`.
     gds_compare_result:
         :class:`~optgdsmet.metrology.gds_compare.GdsCompareResult` (optional).
+    fab_rules:
+        Optional :class:`~optgdsmet.metrology.fab_rules.FabRuleResult`.
     edge_distance_summary:
         Optional precomputed :class:`~optgdsmet.metrology.edge_distance.EdgeDistanceSummary`.
         When omitted, edges are detected on ``warped_image`` without the
@@ -363,4 +391,36 @@ def compute_metrics(
         hole_mean_overlap_ratio=_fmean(holes, "overlap_ratio"),
         hole_mean_centroid_shift_um=_fmean(holes, "centroid_shift_um"),
         island_hole_details=island_hole,
+        **_fab_rule_fields(fab_rules),
     )
+
+
+def _fab_rule_fields(fab_rules) -> dict[str, float]:
+    """Copy fab-rule scalars onto FabricationMetrics fields."""
+    names = (
+        "design_min_thickness_um",
+        "design_p5_thickness_um",
+        "design_min_gap_um",
+        "design_p5_gap_um",
+        "design_min_radius_um",
+        "design_min_radius_abs_um",
+        "design_min_area_um2",
+        "design_min_hole_area_um2",
+        "print_min_thickness_um",
+        "print_p5_thickness_um",
+        "print_min_gap_um",
+        "print_p5_gap_um",
+        "print_min_radius_um",
+        "print_min_radius_abs_um",
+        "print_min_area_um2",
+        "print_min_hole_area_um2",
+        "min_thickness_delta_um",
+        "min_gap_delta_um",
+        "min_radius_delta_um",
+    )
+    values = {name: float("nan") for name in names}
+    if fab_rules is None:
+        return values
+    for name, value in fab_rules.summary_rows():
+        values[name] = float(value)
+    return values

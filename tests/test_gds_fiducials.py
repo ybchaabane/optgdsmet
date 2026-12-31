@@ -5,7 +5,12 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from optgdsmet.gds.fiducials import infer_corner_fiducials_from_gds_mask
+from optgdsmet.gds.fiducials import (
+    find_fiducial_regions,
+    gap_touches_exclusion,
+    infer_corner_fiducials_from_gds_mask,
+    point_in_exclusion,
+)
 
 
 def test_infer_corner_fiducials_from_gds_mask() -> None:
@@ -54,3 +59,28 @@ def test_infer_uses_bbox_center_not_skewed_centroid() -> None:
     # BBox center of BR composite is near (580, 420)
     assert abs(float(br[0]) - 580.0) < 3.0
     assert abs(float(br[1]) - 420.0) < 3.0
+
+
+def test_find_fiducial_regions_covers_corner_marks() -> None:
+    h, w = 600, 900
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.rectangle(mask, (60, 60), (140, 140), color=1, thickness=-1)
+    cv2.rectangle(mask, (60, 460), (140, 540), color=1, thickness=-1)
+    cv2.rectangle(mask, (740, 460), (820, 540), color=1, thickness=-1)
+    cv2.rectangle(mask, (250, 220), (650, 380), color=1, thickness=-1)
+    regions = find_fiducial_regions(mask, pixel_to_gds_affine=np.eye(3, dtype=np.float64))
+    assert regions is not None
+    assert regions.ids == ["TL", "BL", "BR"]
+    assert int(regions.exclusion_mask[100, 100]) == 1
+    assert int(regions.exclusion_mask[300, 450]) == 0
+
+
+def test_gap_touches_exclusion_when_either_feature_is_a_fiducial() -> None:
+    mask = np.zeros((40, 40), dtype=np.uint8)
+    mask[0:10, 0:10] = 1
+    bbox_um = (0.0, 0.0, 40.0, 40.0)
+    pixel_size_um = 1.0
+    assert point_in_exclusion((2.0, 38.0), mask, bbox_um, pixel_size_um)
+    assert not point_in_exclusion((20.0, 20.0), mask, bbox_um, pixel_size_um)
+    assert gap_touches_exclusion((2.0, 38.0), (20.0, 20.0), mask, bbox_um, pixel_size_um)
+    assert not gap_touches_exclusion((18.0, 20.0), (24.0, 20.0), mask, bbox_um, pixel_size_um)

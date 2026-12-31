@@ -16,7 +16,12 @@ import numpy as np
 
 from optgdsmet import __version__ as PIPELINE_VERSION
 from optgdsmet.config import FiducialSpec, PreprocessingConfig, load_config
-from optgdsmet.gds.fiducials import infer_corner_fiducials_from_gds_mask
+from optgdsmet.gds.fiducials import (
+    find_fiducial_regions,
+    gap_touches_exclusion,
+    infer_corner_fiducials_from_gds_mask,
+    point_in_exclusion,
+)
 from optgdsmet.gds.layout import read_gds_polygons
 from optgdsmet.gds.rasterize import (
     compute_bbox_from_center_size,
@@ -26,11 +31,22 @@ from optgdsmet.gds.rasterize import (
 )
 from optgdsmet.io.files import ensure_parent
 from optgdsmet.io.metadata import write_metrics_metadata
-from optgdsmet.metrology.edge_cd import run_measure_cd_cli
+from optgdsmet.metrology.edge_cd import (
+    run_measure_cd_cli,
+    write_cd_feature_metrics_csv,
+    write_cd_metrics_csv,
+    write_gap_feature_metrics_csv,
+)
 from optgdsmet.metrology.edge_distance import (
     compute_signed_edge_distance_um,
     render_edge_distance_map,
     write_edge_distance_stats_csv,
+)
+from optgdsmet.metrology.fab_rules import (
+    measure_fab_rules,
+    measure_fiducial_controls,
+    write_fab_rule_outputs,
+    write_fiducial_controls_csv,
 )
 from optgdsmet.metrology.gds_compare import compare_gds_files
 from optgdsmet.metrology.local_maps import write_local_map_from_points, write_local_map_from_raster
@@ -55,6 +71,7 @@ from optgdsmet.registration.alignment import (
 )
 from optgdsmet.registration.contour import register_fiducial_free
 from optgdsmet.registration.quality import measure_overlay_quality
+from optgdsmet.reports.annotate import append_review_footer, display_pixel_size_um, format_metric
 from optgdsmet.reports.outputs import (
     write_metrics_csv,
     write_overlay_image,
@@ -694,6 +711,67 @@ def _load_fiducial_scores(path: Path) -> dict[str, float]:
     return out
 
 
+def _boxes_px_to_um(
+    boxes_px: list[tuple[int, int, int, int]],
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+) -> list[tuple[float, float, float, float]]:
+    xmin, _, _, ymax = bbox_um
+    boxes_um: list[tuple[float, float, float, float]] = []
+    for x, y, w, h in boxes_px:
+        boxes_um.append(
+            (
+                xmin + float(x) * pixel_size_um,
+                ymax - float(y + h) * pixel_size_um,
+                xmin + float(x + w) * pixel_size_um,
+                ymax - float(y) * pixel_size_um,
+            )
+        )
+    return boxes_um
+
+
+def _gds_overlap_excluding_boxes(
+    design_gds: Path,
+    printed_gds: Path,
+    boxes_um: list[tuple[float, float, float, float]],
+    pixel_size_um: float,
+) -> tuple[float, float, float]:
+    design_polys = read_gds_polygons(design_gds)
+    printed_polys = read_gds_polygons(printed_gds)
+    bbox = compute_bbox_from_polygons([*design_polys, *printed_polys])
+    pitch = float(pixel_size_um)
+    design = rasterize_polygons_cached(design_polys, pixel_size_um=pitch, bbox_um=bbox).mask > 0
+    printed = rasterize_polygons_cached(printed_polys, pixel_size_um=pitch, bbox_um=bbox).mask > 0
+    xmin, _, _, ymax = bbox
+    for x0, y0, x1, y1 in boxes_um:
+        c0 = max(0, int(np.floor((x0 - xmin) / pitch)))
+        c1 = min(design.shape[1], int(np.ceil((x1 - xmin) / pitch)))
+        r0 = max(0, int(np.floor((ymax - y1) / pitch)))
+        r1 = min(design.shape[0], int(np.ceil((ymax - y0) / pitch)))
+        design[r0:r1, c0:c1] = False
+        printed[r0:r1, c0:c1] = False
+    xor_area = float(np.logical_xor(design, printed).sum()) * (pitch**2)
+    return _mask_iou(design, printed), _mask_dice(design, printed), xor_area
+
+
+def _mask_iou(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
+    a = np.asarray(mask_a) > 0
+    b = np.asarray(mask_b) > 0
+    union = float(np.logical_or(a, b).sum())
+    if union <= 0:
+        return float("nan")
+    return float(np.logical_and(a, b).sum()) / union
+
+
+def _mask_dice(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
+    a = np.asarray(mask_a) > 0
+    b = np.asarray(mask_b) > 0
+    denom = float(a.sum() + b.sum())
+    if denom <= 0:
+        return float("nan")
+    return 2.0 * float(np.logical_and(a, b).sum()) / denom
+
+
 def _apply_pre_crop_bottom(image: np.ndarray, frac: float) -> np.ndarray:
     """Zero out bottom fraction of image rows (e.g., SEM footer area)."""
     if not (0.0 <= frac < 1.0):
@@ -1261,10 +1339,12 @@ def main(argv: list[str] | None = None) -> int:
                 geom_map = {g.id: g for g in geometry}
                 weights = np.array(
                     [
-                        max(0.1, geom_map.get(fid, geometry[0]).score)
-                        * (0.5 + geom_map.get(fid, geometry[0]).local_contrast)
-                        if geometry
-                        else 1.0
+                        (
+                            max(0.1, geom_map.get(fid, geometry[0]).score)
+                            * (0.5 + geom_map.get(fid, geometry[0]).local_contrast)
+                            if geometry
+                            else 1.0
+                        )
                         for fid in matched.ids
                     ],
                     dtype=np.float64,
@@ -1378,12 +1458,9 @@ def main(argv: list[str] | None = None) -> int:
             best_transform = fit.transform_px_to_um
             best_median = fid_quality.median_edge_residual_um
             best_model = selected_model
-            if (
-                np.isfinite(contour_quality.median_edge_residual_um)
-                and (
-                    not np.isfinite(best_median)
-                    or contour_quality.median_edge_residual_um <= best_median + 1e-6
-                )
+            if np.isfinite(contour_quality.median_edge_residual_um) and (
+                not np.isfinite(best_median)
+                or contour_quality.median_edge_residual_um <= best_median + 1e-6
             ):
                 best_transform = contour.transform_px_to_um
                 best_median = contour_quality.median_edge_residual_um
@@ -1437,11 +1514,23 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         pixel_size_um = estimate_pixel_size_um(fit.transform_px_to_um)
+        microscope_pixel_size_um = float(pixel_size_um)
         logger.info(
             "Warp pixel size estimated from affine: %.6f um/px (config: %.6f um/px)",
             pixel_size_um,
             cfg_pixel_size_um,
         )
+        annot_path = debug_dir / "fiducials_annot.png"
+        if annot_path.exists() and microscope_pixel_size_um > 0.0:
+            annot_image = cv2.imread(str(annot_path), cv2.IMREAD_COLOR)
+            if annot_image is not None:
+                annotated_review = append_review_footer(
+                    annot_image,
+                    pixel_size_um=microscope_pixel_size_um,
+                    legend=[((0, 0, 255), "detected mark")],
+                )
+                if not cv2.imwrite(str(annot_path), annotated_review):
+                    raise ValueError(f"Failed to write fiducial annotation image: {annot_path}")
         # Always use the config pixel size for warp output so the warped image,
         # GDS raster mask, and all downstream metrology share an identical pixel
         # grid.  The affine-derived value is logged above purely as a diagnostic
@@ -1474,13 +1563,28 @@ def main(argv: list[str] | None = None) -> int:
             cache_tag=f"{args.gds}:{bbox_um}:{pixel_size_um}:overlay_quality",
         )
         image_fiducials_um = points_apply_transform(matched_image_px, fit.transform_px_to_um)
+        fiducial_regions = find_fiducial_regions(
+            design_overlay_raster.mask,
+            design_overlay_raster.pixel_to_gds_affine,
+        )
+        exclusion_mask = None if fiducial_regions is None else fiducial_regions.exclusion_mask
         overlay_quality = measure_overlay_quality(
             warped.warped_image,
             design_overlay_raster.mask,
             pixel_size_um,
             image_fiducials_um=image_fiducials_um,
             gds_fiducials_um=matched.gds_um,
+            exclusion_mask=exclusion_mask,
         )
+        fiducial_overlay_median_um = float("nan")
+        if exclusion_mask is not None:
+            fiducial_overlay = measure_overlay_quality(
+                warped.warped_image,
+                design_overlay_raster.mask,
+                pixel_size_um,
+                exclusion_mask=(exclusion_mask == 0).astype(np.uint8),
+            )
+            fiducial_overlay_median_um = float(fiducial_overlay.median_edge_residual_um)
         logger.info(
             "Overlay quality: median_edge=%.4f µm  p95_edge=%.4f µm  triangle_scale=%.4f  angle_err=%.3f deg",
             overlay_quality.median_edge_residual_um,
@@ -1489,9 +1593,11 @@ def main(argv: list[str] | None = None) -> int:
             overlay_quality.triangle_angle_error_deg,
         )
 
-        ecc_enabled = bool(getattr(args, "ecc_refine", False)) or bool(
-            cfg.thresholds.get("ecc_refine", 0.0)
-        ) or bool(cfg.thresholds.get("ecc_refine_enabled", 0.0))
+        ecc_enabled = (
+            bool(getattr(args, "ecc_refine", False))
+            or bool(cfg.thresholds.get("ecc_refine", 0.0))
+            or bool(cfg.thresholds.get("ecc_refine_enabled", 0.0))
+        )
         if (
             not ecc_enabled
             and np.isfinite(overlay_quality.median_edge_residual_um)
@@ -1719,12 +1825,46 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 interpolation=cv2.INTER_AREA,
             )
+        display_pixel_um = display_pixel_size_um(
+            pixel_size_um,
+            edges_overlay.shape[1],
+            edges_overlay_preview.shape[1],
+        )
+        edges_overlay_preview = append_review_footer(
+            edges_overlay_preview,
+            pixel_size_um=display_pixel_um,
+            legend=[
+                ((255, 255, 0), "microscope edges"),
+                ((0, 255, 255), "design contour"),
+            ],
+            metrics=[
+                line
+                for line in (
+                    format_metric(
+                        "overlay",
+                        overlay_quality.median_edge_residual_um,
+                        "um",
+                    ),
+                )
+                if line is not None
+            ],
+        )
         if not cv2.imwrite(str(edges_overlay_path), edges_overlay_preview):
             raise ValueError(f"Failed to write edges overlay image: {edges_overlay_path}")
+        exclusion_full = None
+        if exclusion_mask is not None:
+            exclusion_full = np.zeros(design_full_raster.mask.shape, dtype=np.uint8)
+            xmin_o, _, _, ymax_o = bbox_um
+            xmin_f, _, _, ymax_f = bbox_full_um
+            col0 = int(round((xmin_o - xmin_f) / pixel_size_um))
+            row0 = int(round((ymax_f - ymax_o) / pixel_size_um))
+            eh, ew = exclusion_mask.shape
+            exclusion_full[row0 : row0 + eh, col0 : col0 + ew] = exclusion_mask
         edge_distance = compute_signed_edge_distance_um(
             edge_mask=warped_edges,
             design_mask=design_full_raster.mask,
             pixel_size_um=pixel_size_um,
+            exclusion_mask=exclusion_full,
         )
         write_edge_distance_stats_csv(edge_distance_stats_path, edge_distance.summary)
         np.save(edge_distance_raster_path, edge_distance.signed_distance_um.astype(np.float32))
@@ -1861,6 +2001,47 @@ def main(argv: list[str] | None = None) -> int:
                 f for f in cd_features if float(f.confidence_score) >= confidence_threshold
             ]
             kept_cd_gaps = [g for g in cd_gaps if float(g.confidence_score) >= confidence_threshold]
+            fiducial_cd_features: list = []
+            fiducial_cd_gaps: list = []
+            if exclusion_mask is not None:
+                device_cd_features = []
+                for feature in kept_cd_features:
+                    if point_in_exclusion(
+                        feature.center_um, exclusion_mask, bbox_um, pixel_size_um
+                    ):
+                        fiducial_cd_features.append(feature)
+                    else:
+                        device_cd_features.append(feature)
+                kept_cd_features = device_cd_features
+                feature_by_id = {feature.feature_id: feature for feature in cd_features}
+                device_cd_gaps = []
+                for gap in kept_cd_gaps:
+                    feature_a = feature_by_id.get(gap.feature_a)
+                    feature_b = feature_by_id.get(gap.feature_b)
+                    if gap_touches_exclusion(
+                        None if feature_a is None else feature_a.center_um,
+                        None if feature_b is None else feature_b.center_um,
+                        exclusion_mask,
+                        bbox_um,
+                        pixel_size_um,
+                    ):
+                        fiducial_cd_gaps.append(gap)
+                    else:
+                        device_cd_gaps.append(gap)
+                kept_cd_gaps = device_cd_gaps
+                write_cd_feature_metrics_csv(met_dir / "cd_feature_metrics.csv", kept_cd_features)
+                write_gap_feature_metrics_csv(met_dir / "gap_feature_metrics.csv", kept_cd_gaps)
+                write_cd_metrics_csv(met_dir / "cd_metrics.csv", kept_cd_features, kept_cd_gaps)
+                if fiducial_cd_features:
+                    write_per_feature_metrics_csv(
+                        met_dir / "fiducial_cd_metrics.csv",
+                        feature_measurements=fiducial_cd_features,
+                    )
+                if fiducial_cd_gaps:
+                    write_per_feature_metrics_csv(
+                        met_dir / "fiducial_gap_metrics.csv",
+                        gap_measurements=fiducial_cd_gaps,
+                    )
             confidence_summary_csv = met_dir / "measurement_confidence_summary.csv"
             with confidence_summary_csv.open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle)
@@ -1871,7 +2052,14 @@ def main(argv: list[str] | None = None) -> int:
                 writer.writerow(["feature_excluded", f"{len(cd_features) - len(kept_cd_features)}"])
                 writer.writerow(["gap_total", f"{len(cd_gaps)}"])
                 writer.writerow(["gap_kept", f"{len(kept_cd_gaps)}"])
-                writer.writerow(["gap_excluded", f"{len(cd_gaps) - len(kept_cd_gaps)}"])
+                writer.writerow(
+                    [
+                        "gap_excluded",
+                        f"{len(cd_gaps) - len(kept_cd_gaps) - len(fiducial_cd_gaps)}",
+                    ]
+                )
+                writer.writerow(["feature_fiducial_controls", f"{len(fiducial_cd_features)}"])
+                writer.writerow(["gap_fiducial_controls", f"{len(fiducial_cd_gaps)}"])
                 writer.writerow(
                     [
                         "feature_confidence_mean",
@@ -1978,6 +2166,51 @@ def main(argv: list[str] | None = None) -> int:
         _cd_feats = kept_cd_features if args.enable_cd else None
         _cd_gaps_kept = kept_cd_gaps if args.enable_cd else None
 
+        logger.info("Measuring fab rules: min thickness, gap, radius, and area")
+        fab_rules_dir = met_dir / "fab_rules"
+        fab_design_mask = metrics_design_mask
+        fab_printed_mask = _printed_mask_arr
+        fab_bbox = metrics_bbox
+        printed_mask_path = met_dir / "printed_mask.png"
+        if printed_mask_path.exists():
+            printed_mask_image = cv2.imread(str(printed_mask_path), cv2.IMREAD_GRAYSCALE)
+            if (
+                printed_mask_image is not None
+                and printed_mask_image.shape == design_overlay_raster.mask.shape
+            ):
+                fab_design_mask = design_overlay_raster.mask
+                fab_printed_mask = printed_mask_image
+                fab_bbox = bbox_um
+        fab_exclusion = exclusion_mask
+        if fab_exclusion is not None and fab_design_mask.shape != fab_exclusion.shape:
+            fab_exclusion = None
+        fab_rule_result = measure_fab_rules(
+            design_mask=fab_design_mask,
+            pixel_size_um=pixel_size_um,
+            bbox_um=fab_bbox,
+            printed_mask=fab_printed_mask,
+            exclusion_mask=fab_exclusion,
+        )
+        fiducial_control_rows: list[dict[str, float | str]] = []
+        if fiducial_regions is not None and fab_design_mask.shape == exclusion_mask.shape:
+            fiducial_control_rows = measure_fiducial_controls(
+                fab_design_mask,
+                fab_printed_mask,
+                fiducial_regions.boxes_px,
+                fiducial_regions.ids,
+                pixel_size_um,
+            )
+            write_fiducial_controls_csv(
+                fab_rules_dir / "fiducial_controls.csv",
+                fiducial_control_rows,
+            )
+        fab_rule_paths = write_fab_rule_outputs(
+            fab_rule_result,
+            fab_rules_dir,
+            fab_bbox,
+        )
+        logger.info("Fab-rule summary: %s", fab_rule_paths["summary"])
+
         fab_metrics = compute_metrics(
             warped_image=metrics_warped,
             design_mask=metrics_design_mask,
@@ -1988,7 +2221,37 @@ def main(argv: list[str] | None = None) -> int:
             gap_measurements=_cd_gaps_kept,
             gds_compare_result=compare_result,
             edge_distance_summary=edge_distance.summary,
+            fab_rules=fab_rule_result,
         )
+        if compare_result is not None:
+            fab_metrics.iou_with_fiducials = float(compare_result.iou)
+        if compare_result is not None and fiducial_regions is not None and printed_gds.exists():
+            device_iou, device_dice, device_xor = _gds_overlap_excluding_boxes(
+                Path(args.gds),
+                printed_gds,
+                _boxes_px_to_um(fiducial_regions.boxes_px, bbox_um, pixel_size_um),
+                pixel_size_um,
+            )
+            fab_metrics.iou = device_iou
+            fab_metrics.dice = device_dice
+            fab_metrics.xor_area_um2 = device_xor
+        if fab_printed_mask is not None and fab_exclusion is not None:
+            design_bin = (np.asarray(fab_design_mask) > 0).astype(np.uint8)
+            print_bin = (np.asarray(fab_printed_mask) > 0).astype(np.uint8)
+            fab_metrics.fiducial_iou = _mask_iou(
+                design_bin * fab_exclusion,
+                print_bin * fab_exclusion,
+            )
+        if fiducial_control_rows:
+            thick = [
+                float(row["print_min_thickness_um"])
+                for row in fiducial_control_rows
+                if "print_min_thickness_um" in row
+                and np.isfinite(float(row["print_min_thickness_um"]))
+            ]
+            if thick:
+                fab_metrics.fiducial_min_thickness_um = float(np.min(thick))
+        fab_metrics.fiducial_overlay_median_um = fiducial_overlay_median_um
 
         metrics_summary_csv = out_dir / "metrics_summary.csv"
         write_metrics_csv(metrics_summary_csv, fab_metrics)
@@ -2010,6 +2273,9 @@ def main(argv: list[str] | None = None) -> int:
             bbox_um=bbox_full_um,
             pixel_size_um=pixel_size_um,
             feature_measurements=_cd_feats,
+            overlay_median_um=overlay_quality.median_edge_residual_um,
+            iou=fab_metrics.iou,
+            cd_bias_median_um=fab_metrics.cd_bias_median_um,
         )
         logger.info("QC overlay: %s", qc_overlay_path)
 
@@ -2029,6 +2295,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"edge_distance_signed_um.npy: {edge_distance_raster_path}")
         print(f"local_edge_bias_map.csv: {local_edge_map.csv_path}")
         print(f"local_edge_bias_map.png: {local_edge_map.png_path}")
+        print(f"fab_rules_summary.csv: {fab_rule_paths['summary']}")
+        print(f"fab_rules_samples.csv: {fab_rule_paths['samples']}")
+        if (fab_rules_dir / "fiducial_controls.csv").exists():
+            print(f"fiducial_controls.csv: {fab_rules_dir / 'fiducial_controls.csv'}")
         print(f"warped_fiducials_debug.png: {reg_dir / 'warped_fiducials_debug.png'}")
         print(f"warped_fiducials_debug_full.png: {reg_dir / 'warped_fiducials_debug_full.png'}")
         print(f"image_fiducials_debug.png: {reg_dir / 'image_fiducials_debug.png'}")
@@ -2042,6 +2312,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"cd_metrics.csv: {met_dir / 'cd_metrics.csv'}")
             print(f"cd_feature_metrics.csv: {cd_feature_csv}")
             print(f"gap_feature_metrics.csv: {gap_feature_csv}")
+            if (met_dir / "fiducial_cd_metrics.csv").exists():
+                print(f"fiducial_cd_metrics.csv: {met_dir / 'fiducial_cd_metrics.csv'}")
+            if (met_dir / "fiducial_gap_metrics.csv").exists():
+                print(f"fiducial_gap_metrics.csv: {met_dir / 'fiducial_gap_metrics.csv'}")
             print(f"excluded_measurements.csv: {excluded_measurements_csv}")
             print(f"measurement_confidence_summary.csv: {confidence_summary_csv}")
             if local_cd_map is not None:
@@ -2055,6 +2329,14 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "path": str((met_dir / "local_edge_bias_map.csv").relative_to(out_dir)),
                 "scope": "per_tile",
+            },
+            {
+                "path": str(fab_rule_paths["summary"].relative_to(out_dir)),
+                "scope": "global",
+            },
+            {
+                "path": str(fab_rule_paths["samples"].relative_to(out_dir)),
+                "scope": "per_feature",
             },
         ]
         if args.enable_cd:
