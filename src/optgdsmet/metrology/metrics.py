@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import numpy as np
 
@@ -209,6 +208,7 @@ def compute_metrics(
     feature_measurements: list | None = None,
     gap_measurements: list | None = None,
     gds_compare_result=None,
+    edge_distance_summary=None,
     max_island_area_um2: float = 2.0,
 ) -> FabricationMetrics:
     """Assemble a :class:`FabricationMetrics` from pre-computed sub-results.
@@ -236,6 +236,10 @@ def compute_metrics(
         List of :class:`~optgdsmet.metrology.edge_cd.GapMeasurement`.
     gds_compare_result:
         :class:`~optgdsmet.metrology.gds_compare.GdsCompareResult` (optional).
+    edge_distance_summary:
+        Optional precomputed :class:`~optgdsmet.metrology.edge_distance.EdgeDistanceSummary`.
+        When omitted, edges are detected on ``warped_image`` without the
+        design-neighborhood filter used by the CLI.
     max_island_area_um2:
         Area threshold for island/hole fidelity analysis (µm²).
     """
@@ -243,13 +247,16 @@ def compute_metrics(
     from optgdsmet.reports.qc import detect_microscope_edges
 
     # ── Edge distance ─────────────────────────────────────────────────────
-    edge_mask = detect_microscope_edges(warped_image)
-    ed = compute_signed_edge_distance_um(
-        edge_mask=edge_mask,
-        design_mask=design_mask,
-        pixel_size_um=pixel_size_um,
-    )
-    s = ed.summary
+    if edge_distance_summary is not None:
+        s = edge_distance_summary
+    else:
+        edge_mask = detect_microscope_edges(warped_image)
+        ed = compute_signed_edge_distance_um(
+            edge_mask=edge_mask,
+            design_mask=design_mask,
+            pixel_size_um=pixel_size_um,
+        )
+        s = ed.summary
 
     # ── CD measurements ───────────────────────────────────────────────────
     cd_bias_mean = float("nan")
