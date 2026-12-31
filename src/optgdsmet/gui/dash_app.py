@@ -326,11 +326,20 @@ def _read_csv_rows(path: Path, limit: int | None = None) -> list[dict[str, str]]
 
 
 def _load_metrics_summary(path: Path) -> list[dict[str, str]]:
-    rows = _read_csv_rows(path, limit=1)
+    rows = _read_csv_rows(path)
     if not rows:
         return []
+    keys = set(rows[0])
+    if {"metric_name", "value"}.issubset(keys):
+        return [{"metric": str(row["metric_name"]), "value": str(row["value"])} for row in rows]
+    if {"metric", "value"}.issubset(keys):
+        return [{"metric": str(row["metric"]), "value": str(row["value"])} for row in rows]
     first = rows[0]
     return [{"metric": key, "value": value} for key, value in first.items()]
+
+
+def _metric_lookup(rows: list[dict[str, str]]) -> dict[str, str]:
+    return {str(row.get("metric", "")): str(row.get("value", "")) for row in rows}
 
 
 def _encode_image(path: Path) -> str:
@@ -591,8 +600,19 @@ def _append_run_message(job_id: str, message: str) -> None:
             step = int(step_match.group(1))
             total = max(1, int(step_match.group(2)))
             progress = max(progress, ((step - 1) / total) * 100.0)
-        elif "Aggregating fabrication metrics" in message:
-            progress = max(progress, 94.0)
+        else:
+            lowered = message.lower()
+            milestones = (
+                ("overlay quality", 32.0),
+                ("ecc", 40.0),
+                ("extract printed", 58.0),
+                ("cd/gap", 76.0),
+                ("aggregating fabrication metrics", 94.0),
+                ("loop_handoff", 98.0),
+            )
+            for needle, value in milestones:
+                if needle in lowered:
+                    progress = max(progress, value)
         job["progress"] = float(np.clip(progress, 0.0, 100.0))
 
 
@@ -677,6 +697,58 @@ def _build_results_views(out_dir: Path, html: Any, dash_table: Any, dcc: Any) ->
         html.Div(f"Output directory: {out_dir}"),
         html.Div(f"QC report: {out_dir / 'qc' / 'qc_report.html'}"),
     ]
+    handoff_path = out_dir / "loop_handoff.json"
+    if handoff_path.exists():
+        summary_blocks.append(html.Div(f"Loop handoff: {handoff_path}"))
+
+    metric_map = _metric_lookup(metrics_rows)
+    transform_payload: dict[str, Any] = {}
+    transform_path = out_dir / "registration" / "transform.json"
+    if transform_path.exists():
+        try:
+            transform_payload = json.loads(transform_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            transform_payload = {}
+
+    card_items = [
+        ("Overlay median residual (µm)", transform_payload.get("overlay_median_edge_residual_um")),
+        ("Overlay p95 residual (µm)", transform_payload.get("overlay_p95_edge_residual_um")),
+        ("Triangle scale ratio", transform_payload.get("triangle_scale_ratio")),
+        ("IoU", metric_map.get("iou")),
+        ("Edge p95 abs (µm)", metric_map.get("edge_distance_p95_abs_um")),
+        ("CD bias mean (µm)", metric_map.get("cd_bias_mean_um")),
+        ("XOR area (µm²)", metric_map.get("xor_area_um2")),
+    ]
+    cards = []
+    for label, raw in card_items:
+        if raw is None or str(raw).strip() in {"", "nan", "None"}:
+            continue
+        cards.append(
+            html.Div(
+                style={
+                    "backgroundColor": "rgba(255,255,255,0.82)",
+                    "padding": "10px 12px",
+                    "borderRadius": "8px",
+                    "minWidth": "140px",
+                },
+                children=[
+                    html.Div(label, style={"fontSize": "12px", "color": "#475569"}),
+                    html.Div(f"{raw}", style={"fontSize": "18px", "fontWeight": "bold"}),
+                ],
+            )
+        )
+    if cards:
+        summary_blocks.append(
+            html.Div(
+                style={
+                    "display": "grid",
+                    "gridTemplateColumns": "repeat(auto-fit, minmax(150px, 1fr))",
+                    "gap": "8px",
+                    "marginTop": "10px",
+                },
+                children=cards,
+            )
+        )
 
     def _table(title: str, rows: list[dict[str, str]], limit: int = 60) -> Any | None:
         if not rows:
@@ -819,6 +891,8 @@ def _build_results_views(out_dir: Path, html: Any, dash_table: Any, dcc: Any) ->
     preview_paths = [
         ("QC Overlay", out_dir / "qc" / "qc_overlay.png"),
         ("Warped (Full)", out_dir / "registration" / "warped_to_gds_full.png"),
+        ("Printed Mask", out_dir / "metrology" / "printed_mask.png"),
+        ("Design Raster", out_dir / "debug" / "gds_ingested.png"),
         ("Sim Geometry Bitmap", out_dir / "simulation" / "geometry_bitmap.png"),
         ("Edge Distance Map", out_dir / "metrology" / "edge_distance_map.png"),
         ("Residual Quiver", out_dir / "registration" / "residuals_quiver.png"),
@@ -905,9 +979,14 @@ def build_app() -> Any:
         children=[
             html.H2("optgdsmet", style={"marginTop": "0", "marginBottom": "6px"}),
             html.Div(
-                "Upload microscope image + GDS, auto-detect fiducials, optionally drag-adjust, "
-                "then run full registration and metrology.",
-                style={"marginBottom": "14px"},
+                "Design-to-fabrication compare step: upload a microscope image and GDS, "
+                "detect and optionally drag-adjust fiducials, then register, compare, and "
+                "export a loop handoff for the next stage.",
+                style={"marginBottom": "8px"},
+            ),
+            html.Div(
+                "1 Upload  →  2 Detect markers  →  3 Adjust overlay  →  4 Run compare  →  5 Review metrics",
+                style={"marginBottom": "14px", "fontWeight": "bold", "color": "#0f766e"},
             ),
             html.Div(
                 style={"display": "grid", "gridTemplateColumns": "1fr 1fr 1fr 1fr", "gap": "12px"},
@@ -973,7 +1052,7 @@ def build_app() -> Any:
             html.Div(
                 style={
                     "display": "grid",
-                    "gridTemplateColumns": "minmax(320px, 1fr) auto auto auto auto",
+                    "gridTemplateColumns": "minmax(280px, 1fr) auto auto auto auto auto",
                     "gap": "10px",
                     "marginTop": "12px",
                     "alignItems": "center",
@@ -990,6 +1069,7 @@ def build_app() -> Any:
                             "border": "1px solid #8aa0b8",
                         },
                     ),
+                    html.Button("Load Demo", id="load-demo-btn", n_clicks=0),
                     html.Button("Detect Markers", id="detect-btn", n_clicks=0),
                     html.Button("Run Pipeline", id="run-btn", n_clicks=0),
                     html.Button("Extract Geometry", id="extract-geometry-btn", n_clicks=0),
@@ -1160,7 +1240,11 @@ def build_app() -> Any:
         trigger = callback_context.triggered[0]["prop_id"].split(".")[0]
 
         if trigger == "detect-btn":
-            if image_contents is None or gds_contents is None:
+            has_uploads = image_contents is not None and gds_contents is not None
+            has_session_files = bool(
+                session and session.get("image_path") and session.get("gds_path")
+            )
+            if not has_uploads and not has_session_files:
                 return (
                     no_update,
                     no_update,
@@ -1168,20 +1252,24 @@ def build_app() -> Any:
                     no_update,
                     no_update,
                     no_update,
-                    "Marker status: upload both microscope image and GDS before detection.",
+                    "Marker status: upload both microscope image and GDS, or click Load Demo.",
                     no_update,
                 )
             try:
                 session_tag = datetime.now(UTC).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
                 session_dir = _SESSION_ROOT / session_tag
                 session_dir.mkdir(parents=True, exist_ok=True)
-                image_path = _save_upload(image_contents, image_name, session_dir, "image")
-                gds_path = _save_upload(gds_contents, gds_name, session_dir, "design")
-
-                if config_contents is not None:
-                    config_path = _save_upload(config_contents, config_name, session_dir, "config")
+                if has_uploads:
+                    image_path = _save_upload(image_contents, image_name, session_dir, "image")
+                    gds_path = _save_upload(gds_contents, gds_name, session_dir, "design")
+                    if config_contents is not None:
+                        config_path = _save_upload(config_contents, config_name, session_dir, "config")
+                    else:
+                        config_path = _DEFAULT_CONFIG
                 else:
-                    config_path = _DEFAULT_CONFIG
+                    image_path = Path(str(session["image_path"]))
+                    gds_path = Path(str(session["gds_path"]))
+                    config_path = Path(str(session.get("config_path") or _DEFAULT_CONFIG))
                 if not config_path.exists():
                     raise ValueError(
                         "No config uploaded and default examples/config.yaml does not exist."
@@ -1319,6 +1407,35 @@ def build_app() -> Any:
             )
 
         raise PreventUpdate
+
+    @app.callback(
+        Output("session-store", "data", allow_duplicate=True),
+        Output("detect-status", "children", allow_duplicate=True),
+        Input("load-demo-btn", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def load_demo_assets(n_clicks: int) -> tuple[Any, str]:
+        if n_clicks <= 0:
+            raise PreventUpdate
+        image_path = Path("examples/img_001.tif")
+        gds_path = Path("examples/design.gds")
+        config_path = _DEFAULT_CONFIG
+        missing = [str(path) for path in (image_path, gds_path, config_path) if not path.exists()]
+        if missing:
+            return no_update, "Marker status: demo assets missing: " + ", ".join(missing)
+        session_tag = datetime.now(UTC).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
+        session_dir = _SESSION_ROOT / session_tag
+        session_dir.mkdir(parents=True, exist_ok=True)
+        return (
+            {
+                "session_key": session_tag,
+                "session_dir": str(session_dir),
+                "image_path": str(image_path),
+                "gds_path": str(gds_path),
+                "config_path": str(config_path),
+            },
+            "Marker status: demo assets loaded. Click Detect Markers.",
+        )
 
     @app.callback(
         Output("run-store", "data"),
