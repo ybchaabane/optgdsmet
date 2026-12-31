@@ -112,6 +112,12 @@ def extract_printed_mask(
                 guided[gray >= t] = 255
             guided = cv2.bitwise_and(guided, guided, mask=(prior_dilated * 255).astype(np.uint8))
         mask = cv2.bitwise_or(adaptive, guided)
+        # Topographic SEM/optical images often yield ridge edges rather than
+        # filled interiors. Close inside a dilated design prior so compare/IoU
+        # sees fabricated regions instead of outlines.
+        fill_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, fill_kernel, iterations=2)
+        mask = cv2.bitwise_and(mask, (prior_dilated * 255).astype(np.uint8))
     else:
         mask = adaptive
 
