@@ -155,6 +155,7 @@ def write_overlay_image(
     pixel_size_um: float,
     feature_measurements: list | None = None,
     tolerance_um: float = 0.05,
+    max_side_px: int = 1400,
 ) -> None:
     """Write a colour QC overlay of GDS contours on the warped SEM image.
 
@@ -224,6 +225,16 @@ def write_overlay_image(
 
         cv2.polylines(
             canvas, [contour], isClosed=True, color=color, thickness=1, lineType=cv2.LINE_AA
+        )
+
+    height, width = canvas.shape[:2]
+    longest = max(height, width)
+    if max_side_px > 0 and longest > max_side_px:
+        scale = float(max_side_px) / float(longest)
+        canvas = cv2.resize(
+            canvas,
+            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+            interpolation=cv2.INTER_AREA,
         )
 
     if not cv2.imwrite(str(path), canvas):

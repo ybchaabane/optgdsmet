@@ -193,17 +193,38 @@ def overlay_gds_and_edges_on_warped(
     return overlay
 
 
-def _copy_or_write_image(source: np.ndarray | Path, target_path: Path) -> Path:
+def _limit_image_side(image: np.ndarray, max_side_px: int | None) -> np.ndarray:
+    """Downsample an image so its longest side is at most ``max_side_px``."""
+    if max_side_px is None or max_side_px <= 0:
+        return image
+    height, width = image.shape[:2]
+    longest = max(height, width)
+    if longest <= max_side_px:
+        return image
+    scale = float(max_side_px) / float(longest)
+    return cv2.resize(
+        image,
+        (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def _copy_or_write_image(
+    source: np.ndarray | Path,
+    target_path: Path,
+    max_side_px: int | None = None,
+) -> Path:
     ensure_parent(target_path)
     if isinstance(source, Path):
         decoded = cv2.imread(str(source), cv2.IMREAD_UNCHANGED)
         if decoded is None:
             raise ValueError(f"Failed to read image: {source}")
-        if not cv2.imwrite(str(target_path), decoded):
-            raise ValueError(f"Failed to write image: {target_path}")
+        image = decoded
     else:
-        if not cv2.imwrite(str(target_path), source):
-            raise ValueError(f"Failed to write image: {target_path}")
+        image = source
+    image = _limit_image_side(image, max_side_px)
+    if not cv2.imwrite(str(target_path), image):
+        raise ValueError(f"Failed to write image: {target_path}")
     return target_path
 
 
@@ -509,6 +530,8 @@ def generate_qc_report(
     edge_min_component_area_px: int = 40,
     edge_max_design_distance_um: float = 12.0,
     confidence_summary_path: str | Path | None = None,
+    edges_path: str | Path | None = None,
+    preview_max_side_px: int = 1400,
     open_browser: bool = True,
 ) -> Path:
     """Generate HTML QC report with four panels and residual summary."""
@@ -583,13 +606,21 @@ def generate_qc_report(
         and int(np.count_nonzero(design_mask)) > 0
     ):
         max_design_distance_px = float(edge_max_design_distance_um / meta.pixel_size_um)
-    edges = detect_microscope_edges(
-        warped_image,
-        edge_strength_quantile=edge_strength_quantile,
-        min_component_area_px=edge_min_component_area_px,
-        design_mask=design_mask if int(np.count_nonzero(design_mask)) > 0 else None,
-        max_design_distance_px=max_design_distance_px,
-    )
+    edges: np.ndarray | None = None
+    if edges_path is not None:
+        edges_candidate = Path(edges_path)
+        if edges_candidate.exists():
+            loaded_edges = cv2.imread(str(edges_candidate), cv2.IMREAD_GRAYSCALE)
+            if loaded_edges is not None and loaded_edges.shape[:2] == warped_image.shape[:2]:
+                edges = loaded_edges
+    if edges is None:
+        edges = detect_microscope_edges(
+            warped_image,
+            edge_strength_quantile=edge_strength_quantile,
+            min_component_area_px=edge_min_component_area_px,
+            design_mask=design_mask if int(np.count_nonzero(design_mask)) > 0 else None,
+            max_design_distance_px=max_design_distance_px,
+        )
     edge_overlay = overlay_gds_and_edges_on_warped(
         warped_image,
         polygons_um=polygons_um,
@@ -598,17 +629,30 @@ def generate_qc_report(
         edges=edges,
     )
 
-    original_asset = _copy_or_write_image(image_path, assets_dir / "original.png")
+    original_asset = _copy_or_write_image(
+        image_path, assets_dir / "original.png", max_side_px=preview_max_side_px
+    )
     detections_asset = _copy_or_write_image(
         detect_candidate if detect_candidate.exists() else image_path,
         assets_dir / "detections_overlay.png",
+        max_side_px=preview_max_side_px,
     )
-    warped_asset = _copy_or_write_image(warped_image, assets_dir / "warped_to_gds.png")
-    gds_overlay_asset = _copy_or_write_image(gds_overlay, assets_dir / "gds_overlay.png")
-    edge_overlay_asset = _copy_or_write_image(edge_overlay, assets_dir / "gds_edges_overlay.png")
+    warped_asset = _copy_or_write_image(
+        warped_image, assets_dir / "warped_to_gds.png", max_side_px=preview_max_side_px
+    )
+    gds_overlay_asset = _copy_or_write_image(
+        gds_overlay, assets_dir / "gds_overlay.png", max_side_px=preview_max_side_px
+    )
+    edge_overlay_asset = _copy_or_write_image(
+        edge_overlay, assets_dir / "gds_edges_overlay.png", max_side_px=preview_max_side_px
+    )
     residual_quiver_asset: Path | None = None
     if residual_quiver_candidate.exists():
-        residual_quiver_asset = _copy_or_write_image(residual_quiver_candidate, assets_dir / "residuals_quiver.png")
+        residual_quiver_asset = _copy_or_write_image(
+            residual_quiver_candidate,
+            assets_dir / "residuals_quiver.png",
+            max_side_px=preview_max_side_px,
+        )
 
     residuals = _load_residual_summary(residuals_candidate if residuals_candidate.exists() else None)
     confidence = _load_confidence_summary(confidence_candidate if confidence_candidate.exists() else None)

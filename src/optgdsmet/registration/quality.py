@@ -93,6 +93,7 @@ def measure_overlay_quality(
     image_fiducials_um: np.ndarray | None = None,
     gds_fiducials_um: np.ndarray | None = None,
     max_design_distance_um: float = 2.0,
+    edges: np.ndarray | None = None,
 ) -> OverlayQuality:
     """Measure how closely warped image edges follow the design boundary."""
     if pixel_size_um <= 0:
@@ -112,12 +113,17 @@ def measure_overlay_quality(
     max_dist_px = max(1.0, float(max_design_distance_um) / float(pixel_size_um))
     from optgdsmet.reports.qc import detect_microscope_edges
 
-    edges = detect_microscope_edges(
-        gray,
-        design_mask=design,
-        max_design_distance_px=max_dist_px,
-    )
-    edge_vals = dist_to_boundary_px[edges > 0] * float(pixel_size_um)
+    if edges is None:
+        edge_mask = detect_microscope_edges(
+            gray,
+            design_mask=design,
+            max_design_distance_px=max_dist_px,
+        )
+    else:
+        edge_mask = np.asarray(edges)
+        if edge_mask.shape[:2] != gray.shape:
+            raise ValueError("edges must match warped image shape")
+    edge_vals = dist_to_boundary_px[edge_mask > 0] * float(pixel_size_um)
     if edge_vals.size == 0:
         median = float("nan")
         p95 = float("nan")

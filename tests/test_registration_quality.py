@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from optgdsmet.registration.quality import measure_overlay_quality, triangle_consistency
+from optgdsmet.reports.qc import detect_microscope_edges
 
 
 def test_triangle_consistency_identity() -> None:
@@ -38,3 +39,8 @@ def test_overlay_quality_is_small_for_aligned_square() -> None:
     shifted = cv2.GaussianBlur(shifted, (5, 5), 0)
     shifted_quality = measure_overlay_quality(shifted, mask, pixel_size_um=0.1)
     assert shifted_quality.median_edge_residual_um > quality.median_edge_residual_um
+
+    edges = detect_microscope_edges(image, design_mask=mask, max_design_distance_px=20.0)
+    reused = measure_overlay_quality(image, mask, pixel_size_um=0.1, edges=edges)
+    assert reused.sampled_edge_count == quality.sampled_edge_count
+    assert reused.median_edge_residual_um == quality.median_edge_residual_um

@@ -1348,6 +1348,8 @@ def main(argv: list[str] | None = None) -> int:
                 contour.median_chamfer_px,
             )
         else:
+            # Keep-best uses the metrology pitch so a coarse score cannot
+            # discard a contour pose that improves the reported overlay.
             design_contour_raster = rasterize_polygons_cached(
                 ingested_polys,
                 pixel_size_um=cfg_pixel_size_um,
@@ -1704,7 +1706,20 @@ def main(argv: list[str] | None = None) -> int:
             pixel_size_um=pixel_size_um,
             edges=warped_edges,
         )
-        if not cv2.imwrite(str(edges_overlay_path), edges_overlay):
+        edges_overlay_preview = edges_overlay
+        overlay_h, overlay_w = edges_overlay.shape[:2]
+        overlay_longest = max(overlay_h, overlay_w)
+        if overlay_longest > 1400:
+            overlay_scale = 1400.0 / float(overlay_longest)
+            edges_overlay_preview = cv2.resize(
+                edges_overlay,
+                (
+                    max(1, int(round(overlay_w * overlay_scale))),
+                    max(1, int(round(overlay_h * overlay_scale))),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        if not cv2.imwrite(str(edges_overlay_path), edges_overlay_preview):
             raise ValueError(f"Failed to write edges overlay image: {edges_overlay_path}")
         edge_distance = compute_signed_edge_distance_um(
             edge_mask=warped_edges,
@@ -1718,7 +1733,20 @@ def main(argv: list[str] | None = None) -> int:
             edge_mask=warped_edges,
             clip_um=args.edge_distance_map_clip_um,
         )
-        if not cv2.imwrite(str(edge_distance_map_path), edge_distance_map):
+        edge_map_preview = edge_distance_map
+        map_h, map_w = edge_distance_map.shape[:2]
+        map_longest = max(map_h, map_w)
+        if map_longest > 1400:
+            map_scale = 1400.0 / float(map_longest)
+            edge_map_preview = cv2.resize(
+                edge_distance_map,
+                (
+                    max(1, int(round(map_w * map_scale))),
+                    max(1, int(round(map_h * map_scale))),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        if not cv2.imwrite(str(edge_distance_map_path), edge_map_preview):
             raise ValueError(f"Failed to write edge-distance map: {edge_distance_map_path}")
         local_map_tile_um = (
             float(args.local_map_tile_um)
@@ -1757,6 +1785,7 @@ def main(argv: list[str] | None = None) -> int:
             edge_strength_quantile=args.edge_strength_quantile,
             edge_min_component_area_px=args.edge_min_component_area_px,
             edge_max_design_distance_um=args.edge_max_design_distance_um,
+            edges_path=edges_mask_path,
             open_browser=False,
         )
 
@@ -1916,6 +1945,7 @@ def main(argv: list[str] | None = None) -> int:
                 edge_strength_quantile=args.edge_strength_quantile,
                 edge_min_component_area_px=args.edge_min_component_area_px,
                 confidence_summary_path=confidence_summary_csv,
+                edges_path=edges_mask_path,
                 open_browser=False,
             )
 

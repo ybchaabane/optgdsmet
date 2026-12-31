@@ -384,8 +384,17 @@ def _encode_image(path: Path, max_side_px: int | None = None) -> str:
     return f"data:image/png;base64,{payload}"
 
 
-def _encode_preview_image(path: Path) -> str:
+def _encode_preview_image(path: Path, max_side_px: int = 1400) -> str:
     image = load_microscope_image(path)
+    height, width = image.shape[:2]
+    longest = max(height, width)
+    if longest > max_side_px:
+        scale = float(max_side_px) / float(longest)
+        image = cv2.resize(
+            image,
+            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
     ok, encoded = cv2.imencode(".png", image)
     if not ok:
         raise ValueError(f"Failed to encode preview for {path}")
@@ -1589,7 +1598,26 @@ def build_app() -> Any:
         caption = "No image loaded yet."
         try:
             if image_contents:
-                preview_src = image_contents
+                raw = _decode_upload(image_contents)
+                decoded = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+                if decoded is None:
+                    preview_src = image_contents
+                else:
+                    height, width = decoded.shape[:2]
+                    longest = max(height, width)
+                    if longest > 1400:
+                        scale = 1400.0 / float(longest)
+                        decoded = cv2.resize(
+                            decoded,
+                            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                    ok, encoded = cv2.imencode(".png", decoded)
+                    preview_src = (
+                        f"data:image/png;base64,{base64.b64encode(encoded.tobytes()).decode('ascii')}"
+                        if ok
+                        else image_contents
+                    )
                 caption = image_name or "Uploaded microscope image"
             elif session and session.get("image_path"):
                 preview_src = _encode_preview_image(Path(str(session["image_path"])))
