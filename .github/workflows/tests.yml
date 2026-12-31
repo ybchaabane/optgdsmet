@@ -12,6 +12,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Install
         run: uv sync --extra dev --extra gui
+      - name: Lint
+        run: uv run ruff check src tests
       - name: Test
         run: uv run pytest
       - name: SEM demo
