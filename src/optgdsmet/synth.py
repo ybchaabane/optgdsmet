@@ -29,6 +29,37 @@ _FIDUCIALS_UM = {
 _DEVICE_ORIGIN_UM = (20.0, 15.0)
 _DEVICE_SIZE_UM = (90.0, 42.0)
 _LAYOUT_SEED = 7
+_LANDMARK_SIZE_UM = 3.0
+_LANDMARKS_UM = {
+    "L1": (32.0, 10.0),
+    "L2": (62.0, 10.0),
+    "L3": (92.0, 10.0),
+    "L4": (62.0, 59.0),
+}
+DEVICE_BBOX_UM = (
+    _DEVICE_ORIGIN_UM[0],
+    _DEVICE_ORIGIN_UM[1],
+    _DEVICE_ORIGIN_UM[0] + _DEVICE_SIZE_UM[0],
+    _DEVICE_ORIGIN_UM[1] + _DEVICE_SIZE_UM[1],
+)
+
+
+@dataclass(frozen=True)
+class SyntheticSpec:
+    """Generator settings. Defaults reproduce the public seed-7 demo."""
+
+    seed: int = 7
+    with_fiducials: bool = True
+    with_landmarks: bool = False
+    sem_angle_deg: float = 1.4
+    phase_angle_deg: float = 1.1
+    scale: float = 1.04
+    translation_px: tuple[float, float] = (0.0, 0.0)
+    noise_sigma: float = 0.0
+    blur_sigma: float = 0.0
+    contrast: float = 1.0
+    bias_px: int = 0
+    write_truth_masks: bool = False
 
 
 @dataclass(frozen=True)
@@ -263,8 +294,17 @@ def _fracture_polygon(outer: np.ndarray, holes: list[np.ndarray]) -> list[np.nda
     return fractured
 
 
+def _add_square_landmark(gf: Any, parent: Any, center_um: tuple[float, float]) -> None:
+    cx, cy = center_um
+    half = 0.5 * _LANDMARK_SIZE_UM
+    parent.add_ref(_rectangle(gf, cx - half, cy - half, cx + half, cy + half))
+
+
 def build_synthetic_layout(
-    gds_path: Path, with_fiducials: bool = True, seed: int = _LAYOUT_SEED
+    gds_path: Path,
+    with_fiducials: bool = True,
+    seed: int = _LAYOUT_SEED,
+    with_landmarks: bool = False,
 ) -> dict[str, tuple[float, float]]:
     """Write a freeform device layout with optional corner fiducials."""
     gf = _require_gdsfactory()
@@ -274,6 +314,9 @@ def build_synthetic_layout(
         for name, center in _FIDUCIALS_UM.items():
             _add_cross_in_box(gf, layout, center)
             fiducials[name] = center
+    if with_landmarks:
+        for center in _LANDMARKS_UM.values():
+            _add_square_landmark(gf, layout, center)
 
     mask = _freeform_device_mask(pixel_size_um=0.05, seed=seed)
     for points in _mask_to_polygons(mask, _DEVICE_ORIGIN_UM, 0.05):
@@ -291,7 +334,7 @@ def _raster_mask(gds_path: Path, pixel_size_um: float) -> tuple[np.ndarray, np.n
     return raster.mask.astype(np.uint8), raster.pixel_to_gds_affine
 
 
-def _process_mask(mask: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+def _process_mask(mask: np.ndarray, rng: np.random.Generator, bias_px: int = 0) -> np.ndarray:
     """Apply lithography-like bias, corner rounding, and line-edge roughness."""
     binary = (mask > 0).astype(np.uint8)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -303,8 +346,18 @@ def _process_mask(mask: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     dist = cv2.distanceTransform(rounded, cv2.DIST_L2, 3) - cv2.distanceTransform(
         1 - rounded, cv2.DIST_L2, 3
     )
-    perturbed = (dist + 0.42 * rough) > 0.0
-    return perturbed.astype(np.uint8)
+    perturbed = ((dist + 0.42 * rough) > 0.0).astype(np.uint8)
+    if bias_px > 0:
+        bias_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * bias_px + 1, 2 * bias_px + 1)
+        )
+        perturbed = cv2.dilate(perturbed, bias_kernel)
+    elif bias_px < 0:
+        bias_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * abs(bias_px) + 1, 2 * abs(bias_px) + 1)
+        )
+        perturbed = cv2.erode(perturbed, bias_kernel)
+    return perturbed
 
 
 def _height_map(mask: np.ndarray) -> np.ndarray:
@@ -432,14 +485,37 @@ def render_phase_image(height: np.ndarray, rng: np.random.Generator) -> np.ndarr
     return np.clip(color + noise, 0, 255).astype(np.uint8)
 
 
+def _apply_image_effects(
+    image: np.ndarray,
+    *,
+    noise_sigma: float,
+    blur_sigma: float,
+    contrast: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Apply optional post-render noise, blur, and contrast changes."""
+    out = image.astype(np.float32)
+    if contrast != 1.0:
+        out = (out - 128.0) * float(contrast) + 128.0
+    if blur_sigma > 0.0:
+        out = cv2.GaussianBlur(out, (0, 0), float(blur_sigma))
+    if noise_sigma > 0.0:
+        out = out + rng.normal(0.0, float(noise_sigma), size=out.shape).astype(np.float32)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def _warp_to_microscope(
     image: np.ndarray,
     pixel_to_gds_affine: np.ndarray,
     mode: MicroscopeMode,
+    *,
+    angle_deg: float | None = None,
+    scale: float = 1.04,
+    translation_px: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[np.ndarray, np.ndarray, float]:
     height, width = image.shape[:2]
-    angle_deg = 1.4 if mode == "sem" else 1.1
-    scale = 1.04
+    if angle_deg is None:
+        angle_deg = 1.4 if mode == "sem" else 1.1
     theta = np.deg2rad(angle_deg)
     rot = np.array(
         [
@@ -458,7 +534,10 @@ def _warp_to_microscope(
     max_xy = rotated.max(axis=0)
     canvas_w = int(np.ceil(max_xy[0] - min_xy[0] + 2.0 * pad))
     canvas_h = int(np.ceil(max_xy[1] - min_xy[1] + 2.0 * pad))
-    translation = np.array([pad - min_xy[0], pad - min_xy[1]], dtype=np.float64)
+    translation = np.array(
+        [pad - min_xy[0] + float(translation_px[0]), pad - min_xy[1] + float(translation_px[1])],
+        dtype=np.float64,
+    )
     design_to_scope = np.array(
         [
             [rot[0, 0], rot[0, 1], translation[0]],
@@ -541,25 +620,59 @@ def generate_synthetic_demo(
     out_dir: Path,
     seed: int = 7,
     with_fiducials: bool = True,
+    spec: SyntheticSpec | None = None,
 ) -> SyntheticDemo:
     """Generate a paired GDS layout plus SEM and phase-contrast microscope images."""
+    settings = spec or SyntheticSpec(seed=seed, with_fiducials=with_fiducials)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     gds_path = out_dir / "design.gds"
-    fiducials = build_synthetic_layout(gds_path, with_fiducials=with_fiducials, seed=seed)
+    fiducials = build_synthetic_layout(
+        gds_path,
+        with_fiducials=settings.with_fiducials,
+        seed=settings.seed,
+        with_landmarks=settings.with_landmarks,
+    )
 
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(settings.seed)
     raster_pixel_um = 0.04
     mask, pixel_to_gds = _raster_mask(gds_path, raster_pixel_um)
-    process = _process_mask(mask, rng)
+    process = _process_mask(mask, rng, bias_px=settings.bias_px)
     height = _height_map(process)
 
     sem_design = render_sem_image(height, rng)
-    phase_design = render_phase_image(height, np.random.default_rng(seed + 1))
-    sem_image, sem_to_gds, sem_pixel_um = _warp_to_microscope(sem_design, pixel_to_gds, "sem")
-    phase_image, phase_to_gds, phase_pixel_um = _warp_to_microscope(
-        phase_design, pixel_to_gds, "phase"
+    phase_design = render_phase_image(height, np.random.default_rng(settings.seed + 1))
+    sem_image, sem_to_gds, sem_pixel_um = _warp_to_microscope(
+        sem_design,
+        pixel_to_gds,
+        "sem",
+        angle_deg=settings.sem_angle_deg,
+        scale=settings.scale,
+        translation_px=settings.translation_px,
     )
+    phase_image, phase_to_gds, phase_pixel_um = _warp_to_microscope(
+        phase_design,
+        pixel_to_gds,
+        "phase",
+        angle_deg=settings.phase_angle_deg,
+        scale=settings.scale,
+        translation_px=settings.translation_px,
+    )
+    if settings.noise_sigma > 0.0 or settings.blur_sigma > 0.0 or settings.contrast != 1.0:
+        sem_image = _apply_image_effects(
+            sem_image,
+            noise_sigma=settings.noise_sigma,
+            blur_sigma=settings.blur_sigma,
+            contrast=settings.contrast,
+            rng=np.random.default_rng(settings.seed + 17),
+        )
+        phase_image = _apply_image_effects(
+            phase_image,
+            noise_sigma=settings.noise_sigma,
+            blur_sigma=settings.blur_sigma,
+            contrast=settings.contrast,
+            rng=np.random.default_rng(settings.seed + 18),
+        )
 
     sem_path = out_dir / "img_sem.png"
     phase_path = out_dir / "img_phase.png"
@@ -571,7 +684,7 @@ def generate_synthetic_demo(
     _write_config(
         config_path,
         expected_size_px,
-        with_fiducials=with_fiducials,
+        with_fiducials=settings.with_fiducials,
         pixel_size_um=sem_pixel_um,
     )
 
@@ -581,16 +694,41 @@ def generate_synthetic_demo(
         for fid, (x_um, y_um) in fiducials.items():
             handle.write(f"{fid},{x_um:.4f},{y_um:.4f}\n")
 
+    landmarks = dict(_LANDMARKS_UM) if settings.with_landmarks else {}
     truth = {
-        "has_fiducials": with_fiducials,
+        "has_fiducials": settings.with_fiducials,
+        "has_landmarks": settings.with_landmarks,
         "fiducials_um": {key: [float(val[0]), float(val[1])] for key, val in fiducials.items()},
+        "landmarks_um": {key: [float(val[0]), float(val[1])] for key, val in landmarks.items()},
+        "landmark_size_um": _LANDMARK_SIZE_UM,
+        "device_bbox_um": list(DEVICE_BBOX_UM),
         "fiducial_box_um": _FIDUCIAL_BOX_UM,
         "layout_bbox_um": list(_LAYOUT_BBOX_UM),
+        "raster_pixel_um": raster_pixel_um,
+        "design_pixel_to_gds": pixel_to_gds.tolist(),
         "sem_pixel_size_um": sem_pixel_um,
         "phase_pixel_size_um": phase_pixel_um,
         "sem_px_to_gds": sem_to_gds.tolist(),
         "phase_px_to_gds": phase_to_gds.tolist(),
+        "spec": {
+            "seed": settings.seed,
+            "with_fiducials": settings.with_fiducials,
+            "with_landmarks": settings.with_landmarks,
+            "sem_angle_deg": settings.sem_angle_deg,
+            "phase_angle_deg": settings.phase_angle_deg,
+            "scale": settings.scale,
+            "translation_px": list(settings.translation_px),
+            "noise_sigma": settings.noise_sigma,
+            "blur_sigma": settings.blur_sigma,
+            "contrast": settings.contrast,
+            "bias_px": settings.bias_px,
+        },
     }
+    if settings.write_truth_masks:
+        cv2.imwrite(str(out_dir / "design_mask.png"), (mask > 0).astype(np.uint8) * 255)
+        cv2.imwrite(str(out_dir / "process_mask.png"), (process > 0).astype(np.uint8) * 255)
+        truth["design_mask"] = "design_mask.png"
+        truth["process_mask"] = "process_mask.png"
     truth_path = out_dir / "truth.json"
     truth_path.write_text(json.dumps(truth, indent=2), encoding="utf-8")
 
@@ -604,5 +742,5 @@ def generate_synthetic_demo(
         truth_path=truth_path,
         expected_size_px=float(expected_size_px),
         pixel_size_um=float(sem_pixel_um),
-        has_fiducials=with_fiducials,
+        has_fiducials=settings.with_fiducials,
     )

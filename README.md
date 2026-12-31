@@ -156,6 +156,7 @@ The experimental figures and reports are derived from laboratory SEM and optical
 - [notebooks/02_interpreting_outputs_and_tuning.ipynb](notebooks/02_interpreting_outputs_and_tuning.ipynb) — how to read overlay, IoU, and CD outputs
 - [SPEC.md](SPEC.md) — flags, metrics, units, sign conventions, and file contracts
 - [docs/reports](docs/reports/README.md) — representative report subsets from actual runs
+- [docs/validation](docs/validation/README.md) — synthetic sweep, independent registration checks, and locked nominal limits
 - [docs/optgdsmet-overview.pdf](docs/optgdsmet-overview.pdf) — short overview deck
 
 ## Citation

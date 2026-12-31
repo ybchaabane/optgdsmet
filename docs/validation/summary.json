@@ -1,0 +1,89 @@
+{
+  "n_cases": 60,
+  "n_ok": 60,
+  "failed_cases": [],
+  "systematic_bias": {
+    "pose_rms_um": {
+      "mean": 0.15199170816578467,
+      "n": 4
+    },
+    "landmark_rms_um": {
+      "mean": 0.15682984807297742,
+      "n": 4
+    },
+    "process_iou": {
+      "mean": 0.589491038851879,
+      "n": 4
+    },
+    "heldout_right_median_um": {
+      "mean": 0.018371572718024254,
+      "n": 4
+    }
+  },
+  "repeatability": {
+    "pose_rms_um": {
+      "std": 0.009978808991450212,
+      "n": 6
+    },
+    "landmark_rms_um": {
+      "std": 0.04627346991304881,
+      "n": 6
+    },
+    "process_iou": {
+      "std": 0.0226205227592742,
+      "n": 6
+    }
+  },
+  "sensitivity": {
+    "bias_px": {
+      "pose_rms_range_um": 0.06384683576672034,
+      "process_iou_range": 0.2972765579465365,
+      "n": 6
+    },
+    "blur_sigma": {
+      "pose_rms_range_um": 0.15281162885995406,
+      "process_iou_range": 0.031438076219167055,
+      "n": 6
+    },
+    "contrast": {
+      "pose_rms_range_um": 0.041781698540095016,
+      "process_iou_range": 0.028435672595715444,
+      "n": 6
+    },
+    "noise_sigma": {
+      "pose_rms_range_um": 0.03475708035736855,
+      "process_iou_range": 0.024455023617621974,
+      "n": 6
+    },
+    "rotation_deg": {
+      "pose_rms_range_um": 0.023668395290343203,
+      "process_iou_range": 0.02474985943007757,
+      "n": 6
+    },
+    "scale": {
+      "pose_rms_range_um": 0.029947657787381343,
+      "process_iou_range": 0.037520702181427334,
+      "n": 6
+    },
+    "translation_px": {
+      "pose_rms_range_um": 0.02276890366803816,
+      "process_iou_range": 0.024414005859274668,
+      "n": 6
+    }
+  },
+  "notes": [
+    "These numbers are synthetic checks against generator truth.",
+    "They are not experimental accuracy and they are not calibrated uncertainty bounds.",
+    "Overlay residual is not independent when contour refinement used the same design contours.",
+    "Pose error, unused landmarks, and the left-fit / right-score contour check are the independent registration scores."
+  ],
+  "figures": [
+    "sweep_bias_px.png",
+    "sweep_blur_sigma.png",
+    "sweep_contrast.png",
+    "sweep_noise_sigma.png",
+    "sweep_rotation_deg.png",
+    "sweep_scale.png",
+    "sweep_translation_px.png"
+  ]
+}

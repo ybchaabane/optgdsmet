@@ -16,7 +16,7 @@ from optgdsmet.vision.microscope import load_microscope_image
 
 pytest.importorskip("gdsfactory")
 
-from optgdsmet.synth import generate_synthetic_demo  # noqa: E402
+from optgdsmet.synth import SyntheticSpec, generate_synthetic_demo  # noqa: E402
 
 
 def _assert_microscopy_like(image: np.ndarray) -> None:
@@ -76,3 +76,21 @@ def test_generate_synthetic_demo_without_fiducials(tmp_path: Path) -> None:
     _assert_microscopy_like(image)
     polygons = read_gds_polygons(demo.gds_path)
     assert len(polygons) >= 6
+
+
+def test_validation_spec_writes_landmarks_and_truth_masks(tmp_path: Path) -> None:
+    """Validation layouts keep three fiducials detectable and write unused landmarks."""
+    demo = generate_synthetic_demo(
+        tmp_path / "synth_val",
+        spec=SyntheticSpec(seed=7, with_landmarks=True, write_truth_masks=True),
+    )
+    truth = json.loads(demo.truth_path.read_text(encoding="utf-8"))
+    assert truth["has_landmarks"] is True
+    assert set(truth["landmarks_um"]) == {"L1", "L2", "L3", "L4"}
+    assert (demo.out_dir / "process_mask.png").exists()
+    assert (demo.out_dir / "design_mask.png").exists()
+
+    cfg = load_config(demo.config_path)
+    image = load_microscope_image(demo.sem_image_path)
+    detections = detect_fiducials(image, cfg.fiducial_spec)
+    assert len(detections) == 3

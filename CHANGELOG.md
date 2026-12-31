@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add a synthetic validation suite with pose, unused-landmark, and held-out contour checks, plus documented sweeps, repeatability, and degraded cases.
+
 ## 0.1.0 — 2026-12-31
 
 First public release of optgdsmet.

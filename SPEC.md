@@ -458,6 +458,7 @@ src/optgdsmet/
 ├── pipeline.py   — AnalysisRequest, run_analysis, loop_handoff.json
 ├── config.py     — load_config(), FiducialSpec, pipeline config dataclasses
 ├── synth.py      — phenomenological SEM and phase-contrast generator
+├── validation/   synthetic sweep, independent registration checks, and reports
 ├── gds/          layout.py, rasterize.py, fiducials.py
 ├── geometry/     frame.py — GdsFrame pixel↔µm coordinate helpers
 ├── gui/          dash_app.py — stepwise compare GUI
@@ -479,6 +480,7 @@ src/optgdsmet/
 - `overlay_p95_edge_residual_um` — 95th-percentile overlay residual. SEM edge bloom can keep this higher than the median.
 - `triangle_scale_ratio` / `triangle_angle_error_deg` — consistency of the three-fiducial triangle after the fit.
 - `rms_um` — RMS of fiducial residuals. A 3-point affine can drive this near zero even when the overlay is imperfect, so do not use it alone.
+- Overlay residual is not an independent registration check when contour refinement used the same design contours. Synthetic pose error, unused landmarks, and held-out contours are documented in [docs/validation](docs/validation/README.md).
 - `inlier_count` / `num_points` — all or nearly all fiducials should be inliers when marks are used.
 
 **Review images** (`qc/qc_overlay.png`, `metrology/gds_edges_overlay.png`, `debug/fiducials_annot.png`):
