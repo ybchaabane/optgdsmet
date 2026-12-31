@@ -1,6 +1,6 @@
 # Contributing
 
-Bug reports and focused pull requests are welcome.
+Bug reports and focused pull requests are welcome. Use the general issue template for bugs, questions, and suggested changes.
 
 ## Setup
 

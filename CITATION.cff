@@ -7,6 +7,14 @@ authors:
     given-names: Yassine
 version: 0.1.0
 license: Apache-2.0
+repository-code: https://github.com/ybchaabane/optgdsmet
+url: https://github.com/ybchaabane/optgdsmet
 abstract: >-
   Deterministic pipeline for aligning microscope images to GDS layouts and
-  comparing fabricated geometry against the design.
+  comparing fabricated integrated-optics geometry against the design.
+keywords:
+  - integrated optics
+  - inverse design
+  - metrology
+  - GDS
+  - SEM

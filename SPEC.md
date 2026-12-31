@@ -2,11 +2,11 @@
 
 ## 1. Goal
 
-`optgdsmet` is a deterministic Python pipeline that:
+`optgdsmet` is a deterministic Python pipeline for the compare step of an integrated-optics design → fab → image loop. Inverse-designed and topology-optimized layouts are awkward to measure by hand, so the pipeline:
 
 - aligns optical or SEM microscope images to a GDS layout, using cross-in-box fiducials when they are present and contour matching when they are missing or weak,
 - warps the image into GDS coordinate space,
-- computes fabrication fidelity metrology (edge distances, CD/gap bias, XOR area, corner rounding),
+- computes fabrication fidelity metrology (edge distances, CD/gap bias, XOR area, corner rounding, min thickness/gap/radius),
 - emits structured per-feature and summary CSV reports, QC overlays, an HTML report, and `loop_handoff.json`.
 
 No machine learning is used. Everything is deterministic given the same inputs and config.
@@ -73,6 +73,9 @@ Image + GDS + config
 [Step 6]  CD / gap metrology guided by GDS feature geometry
       │
       ▼
+Measure fab rules on design and print: min thickness, gap, radius, area
+      │
+      ▼
 Aggregate FabricationMetrics → metrics_summary.csv + metrics_per_feature.csv
       │
       ▼
@@ -97,7 +100,7 @@ Write loop_handoff.json for the next design/fab/image/compare stage
 
 - `debug/image_preprocessed.png` — grayscale image after correction
 - `debug/image_overlay_preprocessed.png` — BGR copy used for overlay warping
-- `debug/fiducials_annot.png` — detected fiducial centres annotated on image
+- `debug/fiducials_annot.png` — detected fiducial centres annotated on image, with a review footer after registration
 - `debug/gds_ingested.png` — GDS rasterised at config pixel size
 - `debug/gds_ingested.json` — bbox and pixel-size metadata for the ingestion
 - `debug/gds_ingested_with_fiducials.png` — GDS raster with nominal fiducial positions overlaid
@@ -126,13 +129,13 @@ Write loop_handoff.json for the next design/fab/image/compare stage
 - `registration/fiducial_geometry.csv` — cross/box offsets and local contrast for each fiducial
 - `registration/fiducials_excluded.csv` — RANSAC outlier fiducials
 - `registration/fiducials_px_refined.csv` — sub-pixel refined centres (if `--local-refine-fiducials`)
-- `registration/warped_to_gds.png` — image warped into the design bbox
-- `registration/warped_to_gds_full.png` — image warped into the full image footprint bbox
+- `registration/warped_to_gds.png` — image warped into the design bbox; left unannotated for downstream metrology
+- `registration/warped_to_gds_full.png` — image warped into the full image footprint bbox; also unannotated
 - `registration/warped_fiducials_debug.png` — warped image with fiducials annotated
 - `registration/warped_fiducials_debug_full.png` — full-bbox version
 - `registration/image_fiducials_debug.png` — original image with matched fiducials and GDS-projected positions
 - `metrology/warped_edges.png` — Canny-like edge mask on warped image
-- `metrology/gds_edges_overlay.png` — GDS edges + warped edges overlaid
+- `metrology/gds_edges_overlay.png` — GDS edges + warped edges overlaid, with a review footer
 - `metrology/edge_distance_stats.csv` — summary statistics of signed edge-to-GDS-boundary distances
 - `metrology/edge_distance_map.png` — per-pixel signed distance heatmap (colour coded)
 - `metrology/edge_distance_signed_um.npy` — full float32 signed distance raster
@@ -184,7 +187,7 @@ Refreshed after Step 6 if CD metrology is run (adds confidence summary panel).
 
 **Outputs (Step 5, inside `metrology/compare/`):**
 
-- `compare_metrics.csv` — IoU, Dice, XOR area, best-fit bias
+- `compare_metrics.csv` — full-layout IoU, Dice, XOR area, best-fit bias. Headline device IoU lives in `metrics_summary.csv` after fiducial boxes are cropped.
 - `bias_sweep.csv` — XOR area at each bias step
 - `xor_vs_bias.png` — XOR-area vs. bias curve plot
 - `corner_tip_metrics.csv` — per-corner retreat values
@@ -210,8 +213,8 @@ Refreshed after Step 6 if CD metrology is run (adds confidence summary panel).
 
 - `metrology/cd_metrics.csv` — global CD summary (mean, median, std, bias, feature count)
 - `metrology/cd_debug.png` — cross-section sample positions overlaid on warped image
-- `metrology/cd_feature_metrics.csv` — per-feature CD measurements
-- `metrology/gap_feature_metrics.csv` — per-gap measurements
+- `metrology/cd_feature_metrics.csv` — per-feature CD measurements for the device. Fiducial sites move to `fiducial_cd_metrics.csv` when marks are found.
+- `metrology/gap_feature_metrics.csv` — per-gap measurements for the device. Gaps that touch a fiducial box move to `fiducial_gap_metrics.csv`.
 - `metrology/excluded_measurements.csv` — features/gaps below confidence threshold
 - `metrology/measurement_confidence_summary.csv` — threshold, kept/excluded counts
 - `metrology/local_cd_bias_map.csv` / `.png` — per-tile median CD bias
@@ -281,10 +284,22 @@ After all steps, a `FabricationMetrics` dataclass is populated from all availabl
 │   ├── cd_debug.png
 │   ├── cd_feature_metrics.csv
 │   ├── gap_feature_metrics.csv
+│   ├── fiducial_cd_metrics.csv
+│   ├── fiducial_gap_metrics.csv
 │   ├── excluded_measurements.csv
 │   ├── measurement_confidence_summary.csv
 │   ├── local_cd_bias_map.csv / .png
-│   └── local_gap_bias_map.csv / .png
+│   ├── local_gap_bias_map.csv / .png
+│   └── fab_rules/
+│       ├── fab_rules_summary.csv
+│       ├── fab_rules_samples.csv
+│       ├── design_thickness_map.png
+│       ├── print_thickness_map.png
+│       ├── design_gap_map.png
+│       ├── print_gap_map.png
+│       ├── thickness_hist.png
+│       ├── gap_hist.png
+│       └── radius_hist.png
 │
 ├── qc/
 │   ├── qc_report.html
@@ -386,9 +401,26 @@ One-row summary populated from whichever steps ran:
 | `cd_bias_nm`                                 | Step 6 (nm, backwards-compat) |
 | `gap_bias_mean_um`                           | Step 6 gap                    |
 | `global_best_fit_bias_um`                    | Step 5 XOR sweep              |
-| `xor_area_um2`, `iou`, `dice`                | Step 5                        |
+| `xor_area_um2`, `iou`, `dice`                | Step 5, then device crop when fiducials are found. `iou_with_fiducials` keeps the full-layout compare score. |
 | `corner_rounding_proxy_mean_um`              | Step 5 corner/tip             |
 | `island_present_count`, `hole_present_count` | Step 5 printed mask           |
+| `design_min_thickness_um`, `print_min_thickness_um` | Fab-rule thickness     |
+| `design_min_gap_um`, `print_min_gap_um`      | Fab-rule gap                  |
+| `design_min_radius_um`, `print_min_radius_um` | Fab-rule radius              |
+| `design_min_area_um2`, `print_min_area_um2`  | Fab-rule area                 |
+
+### 6.8 Fab rules (`metrology/fab_rules/`)
+
+These measurements run on the design raster and, when a printed mask exists, on the print. They use the working pixel grid.
+
+- **Thickness**: twice the distance-transform value at solid peaks. This is the diameter of the largest disk that fits in the feature at that site.
+- **Gap**: the same disk diameter on the void. Peaks within 2 px of the image border, and gaps wider than 5 µm, are ignored so the empty field around the layout does not become a gap.
+- **Radius**: local radius of curvature on contours smoothed by 0.10 µm. `min_radius_um` is the 5th percentile of tight-bend radii. `min_radius_abs_um` is the raw minimum.
+- **Area**: smallest solid component and smallest enclosed hole, ignoring components smaller than 4 px.
+
+When corner fiducials are found, their padded boxes are cropped out of collective device measurements: overlay residual, edge bias, IoU/Dice/XOR, CD median, gap median, and the fab-rule mins. The marks are still measured and written to `metrology/fab_rules/fiducial_controls.csv`, `metrology/fiducial_cd_metrics.csv`, and `metrology/fiducial_gap_metrics.csv`. A gap is a control measurement when either endpoint, or the gap midpoint, falls inside a fiducial box. Print fab-rule measurements use the extracted printed mask, which keeps holes that the printed GDS outline drops. Components smaller than 4 px are dropped before the thickness and radius checks.
+
+Headline IoU, Dice, and XOR in `metrics_summary.csv` and `loop_handoff.json` are the device scores. `metrology/compare/compare_metrics.csv` still reports the full layout, including fiducials. `iou_with_fiducials` stores that full-layout IoU next to the device score.
 
 ---
 
@@ -430,10 +462,10 @@ src/optgdsmet/
 ├── geometry/     frame.py — GdsFrame pixel↔µm coordinate helpers
 ├── gui/          dash_app.py — stepwise compare GUI
 ├── io/           files.py, metadata.py
-├── metrology/    edge_cd.py, edge_distance.py, gds_compare.py,
+├── metrology/    edge_cd.py, edge_distance.py, fab_rules.py, gds_compare.py,
 │                 local_maps.py, metrics.py, printed.py
 ├── registration/ alignment.py, contour.py, quality.py
-├── reports/      outputs.py, qc.py
+├── reports/      annotate.py, outputs.py, qc.py
 └── vision/       fiducials.py, microscope.py, synthetic.py
 ```
 
@@ -449,6 +481,11 @@ src/optgdsmet/
 - `rms_um` — RMS of fiducial residuals. A 3-point affine can drive this near zero even when the overlay is imperfect, so do not use it alone.
 - `inlier_count` / `num_points` — all or nearly all fiducials should be inliers when marks are used.
 
+**Review images** (`qc/qc_overlay.png`, `metrology/gds_edges_overlay.png`, `debug/fiducials_annot.png`):
+
+- A footer under the field of view shows a scale bar derived from the registration pixel size, a color key, and the main metrics when they are available.
+- The warped working images stay unannotated.
+
 **Alignment visualisation** (`registration/residuals_quiver.png`, `qc/qc_report.html`):
 
 - Arrows should be short and randomly oriented. Systematic arrows in one direction indicate a residual translation or rotation error.
@@ -462,6 +499,7 @@ src/optgdsmet/
 **XOR / global bias** (`metrology/compare/compare_metrics.csv`):
 
 - IoU and Dice compare printed geometry with the design. They measure process fidelity, not alignment. A well-aligned but process-shifted print can land near IoU 0.5, as on the lab demo.
+- Read device IoU from `metrics_summary.csv`. The compare CSV is the full-layout score and will sit lower when fiducial boxes are included.
 - `best_fit_bias_um` is the single most robust number for process bias; its sign convention matches `edge_distance_signed_mean_um`.
 
 **CD bias** (`metrology/cd_metrics.csv`):
@@ -477,3 +515,10 @@ src/optgdsmet/
 
 - Uniform colour = spatially homogeneous process.
 - Gradients or hotspots identify regions with elevated process variation (lens field, mask tilt, stitching).
+
+## 10. Limitations
+
+- Raster metrics use the config pixel size. The lab demos run at 25 nm/px.
+- SEM edge bloom keeps overlay p95 above the median even when the median overlay is good.
+- Printed GDS extraction writes outer outlines, so holes are measured on `printed_mask.png`.
+- CD and gap sampling is built around straight rectangular sites. Freeform inverse-design curves are better judged with overlay residual, IoU, edge bias, and the fab-rule maps.

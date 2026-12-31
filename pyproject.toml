@@ -1,9 +1,10 @@
 [project]
 name = "optgdsmet"
 version = "0.1.0"
-description = "Align microscope images to GDS layouts and compare fabricated geometry against the design"
+description = "Align microscope images to GDS layouts and compare fabricated integrated-optics geometry against the design"
 readme = "README.md"
 license = { text = "Apache-2.0" }
+authors = [{ name = "Yassine Ben Chaabane" }]
 requires-python = ">=3.11"
 dependencies = [
     "gdstk>=0.9.57",
@@ -29,6 +30,11 @@ gui = [
 synth = [
     "gdsfactory>=9.40,<10",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ybchaabane/optgdsmet"
+Repository = "https://github.com/ybchaabane/optgdsmet"
+Documentation = "https://github.com/ybchaabane/optgdsmet"
 
 [project.scripts]
 optgdsmet = "optgdsmet.cli.main:main"

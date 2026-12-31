@@ -1,12 +1,12 @@
 # Examples
 
-Lab demo assets for `optgdsmet run`.
+Lab demo assets for `optgdsmet run`. The images are a fabricated integrated-optics structure; the instrument banner and microscope metadata were cropped from the SEM file.
 
 - `img_001.tif`: cropped SEM image of a fabricated structure with three cross-in-box fiducials. The instrument banner and embedded microscope metadata were removed.
 - `img_002.bmp`: optical image of the same structure, with no instrument footer.
 - `design.gds`: corresponding design layout.
 - `config.yaml`: detection and raster settings for the demo.
-- `fiducials_gds.csv`: nominal fiducial centers in GDS microns.
+- `fiducials_gds.csv`: nominal fiducial centers in GDS microns, in the same frame as `design.gds`.
 
 SEM demo:
 

@@ -5,5 +5,7 @@
 First public release of optgdsmet.
 
 - Align SEM or optical microscope images to GDS, with fiducials as a coarse helper and contour registration when marks are missing or weak.
-- Compare printed geometry with the design and write overlay, XOR/IoU, optional CD/gap metrics, and `loop_handoff.json`.
+- Compare printed geometry with the design and write overlay, XOR/IoU, optional CD/gap metrics, fab-rule min thickness/gap/radius, and `loop_handoff.json`.
+- Crop fiducial boxes out of collective device scores, including CD and gap medians, and keep the marks as separate control measurements.
+- Put a scale bar, color key, and summary metrics under review images.
 - Include cropped SEM and optical demo images, a stepwise GUI, and a synthetic SEM / phase-contrast generator.

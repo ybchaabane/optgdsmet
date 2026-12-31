@@ -1,16 +1,19 @@
 metric_id,group,scope,unit,sign_convention,source_file,description
 residual_norm_um,registration,per_fiducial,um,nonnegative,residuals.csv,Fiducial registration residual magnitude.
 rms_um,registration,global,um,nonnegative,transform.json,Root-mean-square fiducial residual.
+overlay_median_edge_residual_um,registration,global,um,nonnegative,transform.json,Median overlay residual after alignment. Fiducial boxes are excluded when marks are found.
+overlay_p95_edge_residual_um,registration,global,um,nonnegative,transform.json,95th-percentile overlay residual.
 edge_bias_um,edge,per_edge,um,positive_outside_design_negative_inside,edge_distance_signed_um.npy,Signed edge distance in warped GDS frame.
 signed_mean,edge,global,um,positive_outside_design_negative_inside,edge_distance_stats.csv,Mean signed edge bias.
 mean_abs,edge,global,um,nonnegative,edge_distance_stats.csv,Mean absolute edge bias.
 p95_abs,edge,global,um,nonnegative,edge_distance_stats.csv,95th percentile absolute edge bias.
-width_bias_um,cd,per_feature,um,positive_wider_than_design,cd_feature_metrics.csv,Measured width minus design width.
-gap_bias_um,gap,per_feature,um,positive_larger_gap_than_design,gap_feature_metrics.csv,Measured gap minus design gap.
-xor_area,overlap,global,um^2,nonnegative,compare/compare_metrics.csv,Symmetric-difference area between design and printed geometries.
+width_bias_um,cd,per_feature,um,positive_wider_than_design,cd_feature_metrics.csv,Measured width minus design width. Device sites only when fiducials are cropped.
+gap_bias_um,gap,per_feature,um,positive_larger_gap_than_design,gap_feature_metrics.csv,Measured gap minus design gap. Device gaps only when fiducials are cropped.
+xor_area,overlap,global,um^2,nonnegative,compare/compare_metrics.csv,Symmetric-difference area between design and printed geometries. This file keeps the full layout including fiducials.
 xor_area_fraction,overlap,global,ratio,nonnegative,compare/compare_metrics.csv,XOR area divided by union area.
-iou,overlap,global,ratio,higher_is_better,compare/compare_metrics.csv,Intersection over union.
-dice,overlap,global,ratio,higher_is_better,compare/compare_metrics.csv,Dice overlap score.
+iou,overlap,global,ratio,higher_is_better,metrics_summary.csv,Headline device IoU. Fiducial boxes are excluded when marks are found.
+iou_with_fiducials,overlap,global,ratio,higher_is_better,metrics_summary.csv,Full-layout IoU including fiducial boxes. Matches compare_metrics.csv.
+dice,overlap,global,ratio,higher_is_better,metrics_summary.csv,Headline device Dice overlap score.
 best_fit_bias,overlap,global,um,positive_bias_expands_design,compare/compare_metrics.csv,Global bias minimizing XOR area.
 corner_rounding_proxy_mean_um,corner_tip,global,um,nonnegative,compare/corner_tip_metrics.csv,Mean positive corner retreat proxy.
 line_end_shortening_mean_um,corner_tip,global,um,nonnegative,compare/corner_tip_metrics.csv,Mean line-end shortening proxy.
@@ -20,3 +23,16 @@ local_cd_bias_um,local_maps,per_tile,um,positive_wider_than_design,local_cd_bias
 local_gap_bias_um,local_maps,per_tile,um,positive_larger_gap_than_design,local_gap_bias_map.csv,Tile-averaged gap bias.
 local_edge_bias_um,local_maps,per_tile,um,positive_outside_design_negative_inside,local_edge_bias_map.csv,Tile-averaged signed edge bias.
 confidence_score,quality,per_measurement,ratio,higher_is_better,cd_metrics.csv,Confidence score used for filtering.
+design_min_thickness_um,fab_rules,global,um,nonnegative,fab_rules/fab_rules_summary.csv,Smallest design inscribed-disk thickness after fiducial crop.
+print_min_thickness_um,fab_rules,global,um,nonnegative,fab_rules/fab_rules_summary.csv,Smallest printed inscribed-disk thickness after fiducial crop.
+design_min_gap_um,fab_rules,global,um,nonnegative,fab_rules/fab_rules_summary.csv,Smallest design inscribed-disk gap. Exterior field and gaps wider than 5 um are ignored.
+print_min_gap_um,fab_rules,global,um,nonnegative,fab_rules/fab_rules_summary.csv,Smallest printed inscribed-disk gap.
+design_min_radius_um,fab_rules,global,um,nonnegative,fab_rules/fab_rules_summary.csv,5th-percentile design bend radius after 0.10 um contour smoothing.
+print_min_radius_um,fab_rules,global,um,nonnegative,fab_rules/fab_rules_summary.csv,5th-percentile printed bend radius after 0.10 um contour smoothing.
+design_min_area_um2,fab_rules,global,um^2,nonnegative,fab_rules/fab_rules_summary.csv,Smallest design solid island after dropping components smaller than 4 px.
+print_min_hole_area_um2,fab_rules,global,um^2,nonnegative,fab_rules/fab_rules_summary.csv,Smallest printed enclosed hole. Measured on printed_mask.png so holes survive.
+fiducial_iou,fiducial_controls,global,ratio,higher_is_better,metrics_summary.csv,IoU measured only inside the cropped fiducial boxes.
+fiducial_min_thickness_um,fiducial_controls,global,um,nonnegative,metrics_summary.csv,Smallest printed fiducial thickness from the control measurements.
+fiducial_overlay_median_um,fiducial_controls,global,um,nonnegative,metrics_summary.csv,Median overlay residual measured only on the fiducial boxes.
+fiducial_cd_bias_um,fiducial_controls,per_feature,um,positive_wider_than_design,fiducial_cd_metrics.csv,Fiducial CD sites kept out of the device CD median.
+fiducial_gap_bias_um,fiducial_controls,per_feature,um,positive_larger_gap_than_design,fiducial_gap_metrics.csv,Gaps that touch a fiducial box, kept out of the device gap median.
