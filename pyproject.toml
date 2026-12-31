@@ -1,7 +1,7 @@
 [project]
 name = "optgdsmet"
 version = "0.1.0"
-description = "Deterministic optical microscope to GDS alignment and fabrication metrology"
+description = "Align microscope images to GDS layouts and compare fabricated geometry against the design"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
