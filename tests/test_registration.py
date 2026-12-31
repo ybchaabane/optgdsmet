@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 from optgdsmet.registration.alignment import (
     estimate_affine_ransac,
     estimate_registration_auto_model,
+    find_transform_ecc_pyramid,
     points_apply_transform,
     refine_transform_weighted,
+    registration_pixel_size_um,
 )
 
 
@@ -88,3 +91,23 @@ def test_refine_transform_weighted_runs_and_improves() -> None:
     w[:3] = 0.3
     fit1 = refine_transform_weighted(src, dst_noisy, fit0.transform_px_to_um, weights=w, model="affine")
     assert fit1.residuals.rms_um <= fit0.residuals.rms_um + 1e-6
+
+
+def test_registration_pixel_size_is_not_finer_than_image() -> None:
+    transform = np.array(
+        [[0.061, 0.0, 0.0], [0.0, -0.061, 10.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    assert registration_pixel_size_um(0.025, transform) == 0.061
+    assert registration_pixel_size_um(0.080, transform) == 0.080
+
+
+def test_ecc_pyramid_recovers_small_translation() -> None:
+    template = np.zeros((640, 800), dtype=np.float32)
+    cv2.rectangle(template, (180, 140), (520, 460), 255.0, thickness=-1)
+    moving = np.zeros_like(template)
+    cv2.rectangle(moving, (188, 133), (528, 453), 255.0, thickness=-1)
+    cc, warp = find_transform_ecc_pyramid(template, moving, max_side_px=256)
+    assert np.isfinite(cc)
+    assert abs(float(warp[0, 2])) > 2.0
+    assert abs(float(warp[1, 2])) > 2.0

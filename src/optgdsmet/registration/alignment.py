@@ -553,6 +553,90 @@ def estimate_pixel_size_um(transform_px_to_um: np.ndarray) -> float:
     return max(1e-6, 0.5 * (col0 + col1))
 
 
+def registration_pixel_size_um(
+    config_pixel_size_um: float,
+    transform_px_to_um: np.ndarray,
+) -> float:
+    """Return a pose-scoring pitch no finer than the microscope sampling."""
+    if config_pixel_size_um <= 0:
+        raise ValueError("config_pixel_size_um must be positive")
+    return max(float(config_pixel_size_um), estimate_pixel_size_um(transform_px_to_um))
+
+
+def _resize_ecc_image(image: np.ndarray, scale: float) -> tuple[np.ndarray, float, float]:
+    """Resize an ECC image and return the actual x/y scale factors."""
+    if scale >= 0.999:
+        return image, 1.0, 1.0
+    height, width = image.shape[:2]
+    new_w = max(8, int(round(width * scale)))
+    new_h = max(8, int(round(height * scale)))
+    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return resized, float(new_w) / float(width), float(new_h) / float(height)
+
+
+def _scale_ecc_warp(warp: np.ndarray, scale_x: float, scale_y: float) -> np.ndarray:
+    """Scale ECC translation when the image pyramid level changes."""
+    scaled = np.asarray(warp, dtype=np.float32).copy()
+    scaled[0, 2] *= float(scale_x)
+    scaled[1, 2] *= float(scale_y)
+    return scaled
+
+
+def find_transform_ecc_pyramid(
+    template: np.ndarray,
+    moving: np.ndarray,
+    *,
+    number_of_iterations: int = 80,
+    termination_eps: float = 1e-5,
+    max_side_px: int = 1024,
+    gauss_filt_size: int = 5,
+) -> tuple[float, np.ndarray]:
+    """Estimate an affine ECC warp coarse-to-fine, capped near ``max_side_px``."""
+    if template.shape != moving.shape:
+        raise ValueError("ECC template and moving images must have the same shape")
+    longest = max(template.shape[:2])
+    finest = 1.0 if longest <= max_side_px else float(max_side_px) / float(longest)
+    scales: list[float] = []
+    scale = finest
+    while True:
+        scales.append(scale)
+        if scale <= finest / 8.0 or max(template.shape[:2]) * scale <= 64:
+            break
+        scale *= 0.5
+    scales = sorted(scales)
+
+    warp = np.eye(2, 3, dtype=np.float32)
+    cc = float("nan")
+    prev_sx = 1.0
+    prev_sy = 1.0
+    for index, level in enumerate(scales):
+        template_lvl, sx, sy = _resize_ecc_image(template, level)
+        moving_lvl, _, _ = _resize_ecc_image(moving, level)
+        if index > 0:
+            warp = _scale_ecc_warp(warp, sx / prev_sx, sy / prev_sy)
+        level_iters = number_of_iterations if index == len(scales) - 1 else max(20, number_of_iterations // 2)
+        level_criteria = (
+            cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
+            int(level_iters),
+            float(termination_eps),
+        )
+        cc, warp = cv2.findTransformECC(
+            templateImage=template_lvl.astype(np.float32),
+            inputImage=moving_lvl.astype(np.float32),
+            warpMatrix=warp,
+            motionType=cv2.MOTION_AFFINE,
+            criteria=level_criteria,
+            inputMask=None,
+            gaussFiltSize=int(gauss_filt_size),
+        )
+        prev_sx, prev_sy = sx, sy
+
+    # Map the finest-level warp back to the original raster.
+    if prev_sx < 0.999 or prev_sy < 0.999:
+        warp = _scale_ecc_warp(warp, 1.0 / prev_sx, 1.0 / prev_sy)
+    return float(cc), np.asarray(warp, dtype=np.float32)
+
+
 def compute_bbox_from_gds_points(
     points_um: np.ndarray, margin_um: float = 0.0
 ) -> tuple[float, float, float, float]:
@@ -718,22 +802,12 @@ def refine_affine_with_ecc(
     template = (design_mask_gds_frame > 0).astype(np.float32) * 255.0
     moving = cv2.normalize(moving, None, 0, 255, cv2.NORM_MINMAX)
 
-    warp_ecc = np.eye(2, 3, dtype=np.float32)
-    criteria = (
-        cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
-        int(number_of_iterations),
-        float(termination_eps),
-    )
-
     try:
-        cc, warp_ecc = cv2.findTransformECC(
-            templateImage=template,
-            inputImage=moving,
-            warpMatrix=warp_ecc,
-            motionType=cv2.MOTION_AFFINE,
-            criteria=criteria,
-            inputMask=None,
-            gaussFiltSize=5,
+        cc, warp_ecc = find_transform_ecc_pyramid(
+            template,
+            moving,
+            number_of_iterations=int(number_of_iterations),
+            termination_eps=float(termination_eps),
         )
     except cv2.error as exc:
         LOGGER.warning("ECC refinement failed; returning original transform. %s", exc)

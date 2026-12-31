@@ -10,7 +10,11 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from optgdsmet.gds.rasterize import compute_bbox_from_polygons, rasterize_polygons
-from optgdsmet.registration.alignment import warp_image_to_gds
+from optgdsmet.registration.alignment import (
+    find_transform_ecc_pyramid,
+    registration_pixel_size_um,
+    warp_image_to_gds,
+)
 from optgdsmet.registration.quality import measure_overlay_quality
 
 LOGGER = logging.getLogger(__name__)
@@ -277,18 +281,8 @@ def refine_transform_with_ecc_structure(
     ).warped_image
     moving = structure_map(warped)
     template = structure_map((design_mask > 0).astype(np.uint8) * 255)
-    warp_ecc = np.eye(2, 3, dtype=np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 80, 1e-5)
     try:
-        cc, warp_ecc = cv2.findTransformECC(
-            templateImage=template,
-            inputImage=moving,
-            warpMatrix=warp_ecc,
-            motionType=cv2.MOTION_AFFINE,
-            criteria=criteria,
-            inputMask=None,
-            gaussFiltSize=5,
-        )
+        cc, warp_ecc = find_transform_ecc_pyramid(template, moving, number_of_iterations=80)
     except cv2.error as exc:
         LOGGER.warning("Contour ECC refinement failed: %s", exc)
         return transform_px_to_um.copy(), float("nan")
@@ -399,7 +393,6 @@ def register_fiducial_free(
     initial_transform_px_to_um: np.ndarray | None = None,
 ) -> ContourRegistrationResult:
     """Register a microscope image to GDS using contours, with optional coarse init."""
-    design = rasterize_polygons(polygons, pixel_size_um=pixel_size_um, bbox_um=bbox_um)
     if initial_transform_px_to_um is None:
         transform, coarse_score = estimate_coarse_transform(image, polygons)
         method = "contour"
@@ -408,14 +401,19 @@ def register_fiducial_free(
         coarse_score = float("nan")
         method = "fiducial+contour"
 
+    # Score and refine near the microscope sampling. The caller still warps
+    # at the finer config pitch for CD and compare.
+    reg_pixel_size_um = registration_pixel_size_um(pixel_size_um, transform)
+    design = rasterize_polygons(polygons, pixel_size_um=reg_pixel_size_um, bbox_um=bbox_um)
+
     def _overlay_quality(candidate: np.ndarray) -> tuple[float, float]:
         warped = warp_image_to_gds(
             image=image,
             transform_px_to_um=candidate,
             bbox_um=bbox_um,
-            pixel_size_um=pixel_size_um,
+            pixel_size_um=reg_pixel_size_um,
         ).warped_image
-        quality = measure_overlay_quality(warped, design.mask, pixel_size_um)
+        quality = measure_overlay_quality(warped, design.mask, reg_pixel_size_um)
         return float(quality.median_edge_residual_um), float(quality.p95_edge_residual_um)
 
     def _is_better(candidate: tuple[float, float], current: tuple[float, float]) -> bool:
@@ -454,7 +452,7 @@ def register_fiducial_free(
         transform_px_to_um=best,
         design_mask=design.mask,
         bbox_um=bbox_um,
-        pixel_size_um=pixel_size_um,
+        pixel_size_um=reg_pixel_size_um,
     )
     if np.isfinite(ecc_cc):
         ecc_quality = _overlay_quality(ecc_transform)
@@ -467,7 +465,7 @@ def register_fiducial_free(
         transform_px_to_um=best,
         design_mask=design.mask,
         bbox_um=bbox_um,
-        pixel_size_um=pixel_size_um,
+        pixel_size_um=reg_pixel_size_um,
     )
     if np.isfinite(chamfer_px):
         chamfer_quality = _overlay_quality(chamfer_transform)
