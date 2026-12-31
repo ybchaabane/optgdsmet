@@ -1,0 +1,9 @@
+# Figure metrics
+
+Numbers below are copied from the pipeline runs used to build `docs/figures`.
+
+- Experimental SEM: overlay 0.137 µm, device IoU 0.585, CD bias median -0.449 µm
+- Experimental optical: overlay 0.103 µm, device IoU 0.610, CD bias median -0.567 µm
+- Synthetic SEM: overlay 0.000 µm, device IoU 0.388, CD bias median -1.366 µm
+- Synthetic phase-contrast: overlay 0.000 µm, device IoU 0.411, CD bias median -2.773 µm
+- Synthetic SEM, no fiducials: overlay 0.000 µm, device IoU 0.388, CD bias median -0.903 µm

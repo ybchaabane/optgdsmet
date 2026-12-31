@@ -1,0 +1,9 @@
+metric,value,unit
+xor_area,641.1662878007,um^2
+xor_area_fraction,0.4611855389,
+intersection_area,749.0904172681,um^2
+union_area,1390.2567050688,um^2
+iou,0.5388144611,
+dice,0.7002981512,
+best_fit_bias,0.0000000000,um
+best_fit_xor_area,645.9649187003,um^2

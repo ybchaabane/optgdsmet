@@ -403,8 +403,8 @@ def _encode_preview_image(path: Path, max_side_px: int = 1400) -> str:
 
 
 def _demo_session(image_path: Path, label: str) -> tuple[dict[str, str] | None, str]:
-    gds_path = Path("examples/design.gds")
-    config_path = _DEFAULT_CONFIG
+    gds_path = Path("examples/synthetic/design.gds")
+    config_path = Path("examples/synthetic/config.yaml")
     missing = [str(path) for path in (image_path, gds_path, config_path) if not path.exists()]
     if missing:
         return None, "Marker status: demo assets missing: " + ", ".join(missing)
@@ -1110,7 +1110,7 @@ def build_app() -> Any:
                                                         children=[
                                                             html.Button("Load SEM Demo", id="load-demo-btn", n_clicks=0),
                                                             html.Button(
-                                                                "Load Optical Demo",
+                                                                "Load Phase Demo",
                                                                 id="load-optical-btn",
                                                                 n_clicks=0,
                                                             ),
@@ -1552,9 +1552,9 @@ def build_app() -> Any:
     ) -> tuple[Any, Any, Any, Any, Any, Any, str, Any]:
         trigger = callback_context.triggered[0]["prop_id"].split(".")[0]
         if trigger == "load-optical-btn":
-            session, status = _demo_session(Path("examples/img_002.bmp"), "Optical")
+            session, status = _demo_session(Path("examples/synthetic/img_phase.png"), "Phase")
         else:
-            session, status = _demo_session(Path("examples/img_001.tif"), "SEM")
+            session, status = _demo_session(Path("examples/synthetic/img_sem.png"), "SEM")
         empty_table = html.Div("No marker coordinates available yet.")
         if session is None:
             return (

@@ -10,9 +10,22 @@ optgdsmet started as the compare step of a larger integrated-optics inverse-desi
 
 The tool sits on the return path of that loop: after fabrication and imaging, it turns the microscope image into as-built geometry and metrics that can feed inverse design or a process update. Simulation stays a user-supplied next stage.
 
-![SEM demo overlay: design contours on the aligned microscope image](docs/figures/sem_overlay.png)
+## Representative results
 
-On the SEM demo, the design overlay lands on the printed structure. Median overlay residual is 0.137 µm. Device IoU against the design is 0.59, which measures print fidelity rather than alignment. Fiducials stay in the run as control measurements and are left out of these collective scores. Review images carry a scale bar, a color key, and the main metrics under the field of view.
+![Experimental and synthetic overlays](docs/figures/hero_comparison.png)
+
+The top row is experimental: laboratory SEM and optical images of a fabricated freeform structure, with design contours drawn after alignment. The bottom row is the public synthetic demo, generated to resemble that case without redistributing the raw lab files.
+
+| Case | Evidence | Overlay residual | Device IoU | Device CD bias median |
+| --- | --- | --- | --- | --- |
+| Experimental SEM | Experimentally demonstrated | 0.137 µm | 0.585 | −0.449 µm |
+| Experimental optical | Experimentally demonstrated | 0.103 µm | 0.610 | −0.567 µm |
+| Synthetic SEM | Synthetically validated | 0.000 µm | 0.388 | −1.366 µm |
+| Synthetic phase-contrast | Synthetically validated | 0.000 µm | 0.411 | −2.773 µm |
+
+Overlay residual is the alignment score. Device IoU measures print fidelity, not alignment. Fiducials stay in the run as control measurements and are left out of these collective scores. Review images carry a scale bar, a color key, and the main metrics under the field of view.
+
+On the synthetic freeform demo, alignment is tight and the extracted printed mask fills narrow gaps, so IoU and CD sit lower than on the experimental runs. Use overlay residual to judge registration. Representative report subsets are in [docs/reports](docs/reports/README.md).
 
 ## What it does
 
@@ -27,61 +40,43 @@ The pipeline is deterministic.
 layout / GDS  →  fabrication  →  microscope image  →  optgdsmet  →  metrics + printed GDS  →  iterate
 ```
 
-## Metrics
+## Use cases
 
-These are the names that appear in `metrics_summary.csv`, `loop_handoff.json`, and the review-image footer.
-
-| Name | What it measures | How to read it |
-| --- | --- | --- |
-| Overlay residual | Median distance from detected image edges to the design boundary after alignment, excluding fiducial boxes | Alignment quality. On the SEM demo it is about 0.137 µm. |
-| Overlay p95 | 95th-percentile overlay residual | Higher than the median on SEM images because edge bloom sits outside the GDS contour. |
-| RMS | Root-mean-square fiducial residual | A 3-point affine can drive this near zero even when the overlay is imperfect. Do not use it alone. |
-| IoU | Intersection over union of the printed geometry and the design, excluding fiducial boxes | Print fidelity, not alignment. A well-aligned but process-shifted print can land near 0.5. SEM demo device IoU: 0.59. |
-| Fiducial controls | The same overlay, IoU, thickness, and CD checks run on the cropped marks | Use these to see whether the marks printed, without letting them move the device medians. |
-| Dice | Overlap score related to IoU, `2 ∩ / (A + B)` | Same role as IoU; slightly less harsh on partial overlap. |
-| XOR area | Area that belongs to the print or the design, but not both | Grows when the printed shape differs from the layout. |
-| Edge bias | Signed distance from printed edges to the design boundary | Positive mean: features under-sized. Negative mean: features over-sized. |
-| Best-fit bias | Single global bias that best matches print to design | Compact process-bias number. Sign matches edge bias. |
-| CD | Critical dimension: measured feature width | Compared with the design width at sampled sites. |
-| CD bias | Measured width minus design width | Positive: printed wider than designed. SEM demo device median: about −0.45 µm. |
-| Gap | Spacing between neighbouring features | Same idea as CD, for the void rather than the solid. Gaps that touch a fiducial box stay in the control file. |
-| Gap bias | Measured gap minus design gap | Positive: printed gap wider than designed. |
-| Corner retreat | How far a design corner sits from the printed boundary | Proxy for corner rounding. |
-| Island / hole fidelity | Whether small design islands and holes appear in the print, and how well they overlap | Catches missing or filled small features that IoU can hide. |
-| Min thickness | Smallest inscribed-disk diameter on the solid, measured on the design and on the print | Fab linewidth floor. Compare `design_min_thickness_um` with `print_min_thickness_um`. |
-| Min gap | Smallest inscribed-disk diameter on the void between features | Fab spacing floor. The exterior field around the layout is excluded. |
-| Min radius | 5th percentile of local radii of curvature after 0.10 µm contour smoothing | Fab bend-radius floor. The absolute minimum is also written; on a raster it is dominated by sharp corners and pixel staircasing. |
-| Min area / min hole area | Smallest solid island and smallest enclosed hole | Catches tiny leftover features and pinholes. |
-
-Use overlay residual to judge alignment. Use IoU, edge bias, CD, gap, and the fab-rule mins to judge the print against the design. Headline IoU in `metrics_summary.csv` and `loop_handoff.json` is the device score. `compare_metrics.csv` keeps the full-layout IoU, including fiducials. Flag details and file names are in [SPEC.md](SPEC.md).
-
-## Limitations
-
-The working grid follows the config pixel size, 25 nm/px on the lab demos. SEM edge bloom and contour noise keep overlay p95 above the median. Printed GDS outlines currently drop holes, so hole-area and print fab-rule checks use `printed_mask.png`. CD and gap sampling look for straight rectangular sites, so freeform inverse-design curves are covered more completely by overlay, IoU, edge bias, and the fab-rule maps than by the CD table.
+- Compare an inverse-designed or topology-optimized print with the GDS after SEM or optical imaging.
+- Check whether a process change moved overlay, linewidth, or gap.
+- Run the same compare path on a synthetic SEM or phase-contrast image when a redistributable lab dataset is not available.
+- Hand `loop_handoff.json` to a later simulation or design-update step.
 
 ## Quickstart
 
-Requires Python 3.11 or later.
+Requires Python 3.11 or later. The public demo is synthetic.
 
 ```bash
 uv sync --extra dev
 uv run optgdsmet run \
-  --image examples/img_001.tif \
-  --gds examples/design.gds \
-  --config examples/config.yaml \
-  --out out/sem_demo \
+  --image examples/synthetic/img_sem.png \
+  --gds examples/synthetic/design.gds \
+  --config examples/synthetic/config.yaml \
+  --out out/synth_sem_demo \
   --enable-cd
 ```
 
-Optical demo:
+Phase-contrast demo:
 
 ```bash
 uv run optgdsmet run \
-  --image examples/img_002.bmp \
-  --gds examples/design.gds \
-  --config examples/config.yaml \
-  --out out/optical_demo \
+  --image examples/synthetic/img_phase.png \
+  --gds examples/synthetic/design.gds \
+  --config examples/synthetic/config.yaml \
+  --out out/synth_phase_demo \
   --enable-cd
+```
+
+Regenerate the synthetic assets:
+
+```bash
+uv sync --extra dev --extra synth
+uv run optgdsmet generate-synthetic --out examples/synthetic --seed 7
 ```
 
 GUI:
@@ -91,9 +86,9 @@ uv sync --extra gui
 uv run optgdsmet-gui --host 127.0.0.1 --port 8050
 ```
 
-Open `http://127.0.0.1:8050`, then load the SEM or optical demo.
+Open `http://127.0.0.1:8050`, then load the SEM or phase-contrast demo.
 
-A successful run writes `out/sem_demo/qc/qc_overlay.png`, metrics CSVs, a printed GDS, and `loop_handoff.json`. The warped working image stays unannotated so later metrology still sees the raw pixels.
+A successful run writes `out/synth_sem_demo/qc/qc_overlay.png`, metrics CSVs, a printed GDS, and `loop_handoff.json`. The warped working image stays unannotated so later metrology still sees the raw pixels.
 
 ## Python API
 
@@ -103,10 +98,10 @@ from optgdsmet.pipeline import AnalysisRequest, run_analysis
 
 result = run_analysis(
     AnalysisRequest(
-        image=Path("examples/img_001.tif"),
-        gds=Path("examples/design.gds"),
-        config=Path("examples/config.yaml"),
-        out=Path("out/sem_demo"),
+        image=Path("examples/synthetic/img_sem.png"),
+        gds=Path("examples/synthetic/design.gds"),
+        config=Path("examples/synthetic/config.yaml"),
+        out=Path("out/synth_sem_demo"),
         enable_cd=True,
     )
 )
@@ -120,22 +115,48 @@ Downstream tools should read `loop_handoff.json`.
 
 | File | Role |
 | --- | --- |
-| `examples/img_001.tif` | Cropped SEM image with three cross-in-box fiducials |
-| `examples/img_002.bmp` | Optical image of the same structure |
-| `examples/design.gds` | Corresponding layout |
-| `examples/config.yaml` | Detection and raster settings |
+| `examples/synthetic/img_sem.png` | Synthetic SEM image with three cross-in-box fiducials |
+| `examples/synthetic/img_phase.png` | Synthetic phase-contrast image of the same layout |
+| `examples/synthetic/design.gds` | Original freeform layout used by the synthetic demo |
+| `examples/synthetic/config.yaml` | Detection and raster settings for the synthetic demo |
+| `examples/synthetic/fiducials_gds.csv` | Nominal fiducial centers in GDS microns |
 
-The instrument banner and microscope metadata were cropped from the SEM image. See [examples/README.md](examples/README.md).
+See [examples/README.md](examples/README.md).
+
+## Evidence, modalities, and assumptions
+
+| Capability | Evidence |
+| --- | --- |
+| Align a laboratory SEM or optical image to a freeform GDS using three cross-in-box fiducials, then contour-refine | Experimentally demonstrated |
+| Register a synthetic SEM image with or without fiducials | Synthetically validated |
+| Extract a printed mask and report overlay, IoU, edge bias, and optional CD/gap | Experimentally demonstrated on the lab images; synthetically validated on the public demo |
+| Feed `loop_handoff.json` into a later simulation or design update | The file contract is implemented; the downstream simulation is user-supplied |
+| Absolute CD accuracy on freeform curves | CD sampling looks for straight sites, so freeform curves are better judged with overlay, IoU, edge bias, and fab-rule maps |
+
+Supported microscope inputs are 8-bit SEM and optical / phase-contrast images. The layout is a GDS with optional cross-in-box fiducials. Three marks at top-left, bottom-left, and bottom-right give a coarse pose; contour matching can register the structure when marks are missing or weak.
+
+The pipeline assumes the image and GDS show the same structure, the config pixel size is close enough for rasterization, and the printed features have enough local contrast to detect edges. It does not model the lithography process, and it does not replace a calibrated CD-SEM recipe.
+
+## Metrics
+
+Metric names, units, and sign conventions are in [SPEC.md](SPEC.md). Use overlay residual to judge alignment. Use IoU, edge bias, CD, gap, and the fab-rule mins to judge the print against the design. Headline IoU in `metrics_summary.csv` and `loop_handoff.json` is the device score. `compare_metrics.csv` keeps the full-layout IoU, including fiducials.
+
+## Limitations
+
+The working grid follows the config pixel size: 25 nm/px on the experimental lab runs, and about 77 nm/px on the public synthetic demo. SEM edge bloom and contour noise keep overlay p95 above the median. Printed GDS outlines currently drop holes, so hole-area and print fab-rule checks use `printed_mask.png`. CD and gap sampling look for straight rectangular sites, so freeform curves are covered more completely by overlay, IoU, edge bias, and the fab-rule maps than by the CD table.
+
+## Provenance
+
+The experimental figures and reports are derived from laboratory SEM and optical images of a fabricated structure. The raw images and the corresponding layout are not redistributed. The public demo is synthetic: original freeform geometry, rendered SEM and phase-contrast images, and a matching GDS. Redistribution permission for the raw laboratory files is not established, so those files are omitted from the public example.
 
 ## Documentation
 
-- [notebooks/00_setup_and_quickstart.ipynb](notebooks/00_setup_and_quickstart.ipynb) — install and run the SEM demo
+- [notebooks/00_setup_and_quickstart.ipynb](notebooks/00_setup_and_quickstart.ipynb) — install and run the synthetic SEM demo
 - [notebooks/01_stage_by_stage_pipeline.ipynb](notebooks/01_stage_by_stage_pipeline.ipynb) — detection, registration, compare, CD
 - [notebooks/02_interpreting_outputs_and_tuning.ipynb](notebooks/02_interpreting_outputs_and_tuning.ipynb) — how to read overlay, IoU, and CD outputs
-- [SPEC.md](SPEC.md) — flags, metrics, and file contracts
+- [SPEC.md](SPEC.md) — flags, metrics, units, sign conventions, and file contracts
+- [docs/reports](docs/reports/README.md) — representative report subsets from actual runs
 - [docs/optgdsmet-overview.pdf](docs/optgdsmet-overview.pdf) — short overview deck
-
-Optional extra: `uv sync --extra dev --extra synth` then `uv run optgdsmet generate-synthetic --out out/synthetic` for a paired synthetic GDS plus SEM and phase-contrast images. Add `--no-fiducials` to exercise contour registration.
 
 ## Citation
 

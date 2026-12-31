@@ -20,12 +20,15 @@ MicroscopeMode = Literal["sem", "phase"]
 _LAYER = (1, 0)
 _FIDUCIAL_BOX_UM = 8.0
 _FIDUCIAL_LINE_UM = 0.85
-_LAYOUT_BBOX_UM = (0.0, 0.0, 80.0, 60.0)
+_LAYOUT_BBOX_UM = (0.0, 0.0, 118.0, 64.0)
 _FIDUCIALS_UM = {
-    "TL": (10.0, 50.0),
+    "TL": (10.0, 54.0),
     "BL": (10.0, 10.0),
-    "BR": (70.0, 10.0),
+    "BR": (108.0, 10.0),
 }
+_DEVICE_ORIGIN_UM = (20.0, 15.0)
+_DEVICE_SIZE_UM = (90.0, 42.0)
+_LAYOUT_SEED = 7
 
 
 @dataclass(frozen=True)
@@ -65,17 +68,6 @@ def _rectangle(gf: Any, xmin: float, ymin: float, xmax: float, ymax: float) -> A
     return component
 
 
-def _ellipse(gf: Any, center: tuple[float, float], radii: tuple[float, float]) -> Any:
-    component = gf.Component()
-    theta = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
-    points = [
-        (center[0] + radii[0] * float(np.cos(t)), center[1] + radii[1] * float(np.sin(t)))
-        for t in theta
-    ]
-    component.add_polygon(points, layer=_LAYER)
-    return component
-
-
 def _add_cross_in_box(gf: Any, parent: Any, center_um: tuple[float, float]) -> None:
     cx, cy = center_um
     half = 0.5 * _FIDUCIAL_BOX_UM
@@ -97,10 +89,184 @@ def _add_cross_in_box(gf: Any, parent: Any, center_um: tuple[float, float]) -> N
     parent.add_ref(mark)
 
 
+def _anisotropic_field(
+    shape: tuple[int, int],
+    rng: np.random.Generator,
+    sigma_x: float,
+    sigma_y: float,
+) -> np.ndarray:
+    noise = rng.normal(0.0, 1.0, size=shape).astype(np.float32)
+    field = cv2.GaussianBlur(noise, (0, 0), sigmaX=sigma_x, sigmaY=sigma_y)
+    field -= float(field.mean())
+    scale = float(np.max(np.abs(field))) + 1e-6
+    return field / scale
+
+
+def _freeform_device_mask(pixel_size_um: float, seed: int) -> np.ndarray:
+    """Build an original freeform slab with carved channels, a bottom rail, and right-hand tapers."""
+    rng = np.random.default_rng(seed)
+    width_px = max(32, int(round(_DEVICE_SIZE_UM[0] / pixel_size_um)))
+    height_px = max(32, int(round(_DEVICE_SIZE_UM[1] / pixel_size_um)))
+    yy, xx = np.mgrid[:height_px, :width_px].astype(np.float32)
+    x_n = xx / max(width_px - 1, 1)
+    y_n = yy / max(height_px - 1, 1)
+
+    slab_right = int(round(0.80 * (width_px - 1)))
+    mask = np.zeros((height_px, width_px), dtype=np.uint8)
+    margin = max(3, int(round(0.6 / pixel_size_um)))
+    rail_h = max(5, int(round(1.5 / pixel_size_um)))
+
+    coarse = _anisotropic_field((height_px, width_px), rng, sigma_x=8.0, sigma_y=3.2)
+    mid = _anisotropic_field((height_px, width_px), rng, sigma_x=4.0, sigma_y=1.8)
+    diagonal = _anisotropic_field((height_px, width_px), rng, sigma_x=6.0, sigma_y=1.7)
+    field = 0.46 * coarse + 0.32 * mid + 0.22 * diagonal
+    field += 0.28 * np.sin(2.0 * np.pi * (1.8 * x_n + 1.1 * y_n))
+    field += 0.14 * np.sin(2.0 * np.pi * (3.1 * x_n - 0.6 * y_n))
+
+    slab = np.zeros_like(mask, dtype=bool)
+    slab[margin : height_px - rail_h, margin:slab_right] = True
+    ribbons = np.abs(field) < 0.085
+    lobes = field > float(np.quantile(field[slab], 0.90))
+    mask[slab & (ribbons | lobes)] = 1
+    mask[:, slab_right:] = 0
+    mask[:margin, :] = 0
+    mask[:, :margin] = 0
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), 1.05)
+    mask = (mask > 0.42).astype(np.uint8)
+
+    inv = (1 - mask).astype(np.uint8)
+    n_holes, hole_labels, hole_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
+    min_hole = max(12, int(round(0.55 / (pixel_size_um * pixel_size_um))))
+    for label in range(1, n_holes):
+        x, y, w, h, area = hole_stats[label]
+        touches_border = x == 0 or y == 0 or x + w >= width_px or y + h >= height_px
+        if (not touches_border) and int(area) < min_hole:
+            mask[hole_labels == label] = 1
+
+    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    min_area = max(36, int(round(1.4 / (pixel_size_um * pixel_size_um))))
+    cleaned = np.zeros_like(mask)
+    for label in range(1, n_labels):
+        if int(stats[label, cv2.CC_STAT_AREA]) >= min_area:
+            cleaned[labels == label] = 1
+    mask = cleaned
+
+    for tip_y, length_um, half_um in ((0.30, 16.0, 5.0), (0.62, 13.0, 4.3)):
+        base_x = slab_right - 4
+        tip_x = min(width_px - 2, base_x + int(round(length_um / pixel_size_um)))
+        cy = int(round(tip_y * (height_px - 1)))
+        half = max(3, int(round(half_um / pixel_size_um)))
+        taper = np.array(
+            [
+                [base_x, cy - half],
+                [tip_x, cy],
+                [base_x, cy + half],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(mask, [taper], 1)
+
+    mask[-rail_h:, margin:slab_right] = 1
+    return mask
+
+
+def _mask_to_polygons(
+    mask: np.ndarray, origin_um: tuple[float, float], pixel_size_um: float
+) -> list[np.ndarray]:
+    """Convert a binary mask into simple GDS polygons, cutting holes out of parents."""
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if hierarchy is None:
+        return []
+    hierarchy = hierarchy[0]
+    polygons: list[np.ndarray] = []
+
+    def _to_um(contour: np.ndarray) -> np.ndarray:
+        pts = contour.reshape(-1, 2).astype(np.float64)
+        x = origin_um[0] + (pts[:, 0] + 0.5) * pixel_size_um
+        y = origin_um[1] + (_DEVICE_SIZE_UM[1] - (pts[:, 1] + 0.5) * pixel_size_um)
+        simplified = cv2.approxPolyDP(
+            np.column_stack([x, y]).astype(np.float32),
+            epsilon=0.35 * pixel_size_um,
+            closed=True,
+        )
+        return simplified.reshape(-1, 2).astype(np.float64)
+
+    for index, contour in enumerate(contours):
+        if hierarchy[index][3] != -1:
+            continue
+        if contour.shape[0] < 3:
+            continue
+        outer = _to_um(contour)
+        if outer.shape[0] < 3:
+            continue
+        child = hierarchy[index][2]
+        holes: list[np.ndarray] = []
+        while child != -1:
+            hole = _to_um(contours[child])
+            if hole.shape[0] >= 3:
+                holes.append(hole)
+            child = hierarchy[child][0]
+        polygons.extend(_fracture_polygon(outer, holes))
+    return polygons
+
+
+def _fracture_polygon(outer: np.ndarray, holes: list[np.ndarray]) -> list[np.ndarray]:
+    """Turn a possibly holed contour into simple polygons the rasterizer can fill."""
+    from shapely.geometry import Polygon
+    from shapely.validation import make_valid
+
+    geom = Polygon(outer, holes)
+    if not geom.is_valid:
+        geom = make_valid(geom)
+    if geom.is_empty:
+        return []
+
+    parts: list[Any]
+    if geom.geom_type == "Polygon":
+        parts = [geom]
+    elif geom.geom_type == "MultiPolygon":
+        parts = list(geom.geoms)
+    else:
+        parts = [item for item in getattr(geom, "geoms", []) if item.geom_type == "Polygon"]
+
+    fractured: list[np.ndarray] = []
+    for part in parts:
+        if part.is_empty or part.area <= 0.0:
+            continue
+        if not part.interiors:
+            coords = np.asarray(part.exterior.coords[:-1], dtype=np.float64)
+            if coords.shape[0] >= 3:
+                fractured.append(coords)
+            continue
+        import gdstk
+
+        solid = gdstk.Polygon(np.asarray(part.exterior.coords[:-1], dtype=np.float64))
+        cutters = [
+            gdstk.Polygon(np.asarray(ring.coords[:-1], dtype=np.float64))
+            for ring in part.interiors
+            if len(ring.coords) >= 4
+        ]
+        pieces = gdstk.boolean([solid], cutters, "not") if cutters else [solid]
+        if not pieces:
+            coords = np.asarray(part.exterior.coords[:-1], dtype=np.float64)
+            if coords.shape[0] >= 3:
+                fractured.append(coords)
+            continue
+        for piece in pieces:
+            coords = np.asarray(piece.points, dtype=np.float64)
+            if coords.shape[0] >= 3:
+                fractured.append(coords)
+    return fractured
+
+
 def build_synthetic_layout(
-    gds_path: Path, with_fiducials: bool = True
+    gds_path: Path, with_fiducials: bool = True, seed: int = _LAYOUT_SEED
 ) -> dict[str, tuple[float, float]]:
-    """Write a gdsfactory layout with a simple device and optional corner fiducials."""
+    """Write a freeform device layout with optional corner fiducials."""
     gf = _require_gdsfactory()
     layout = gf.Component(f"OPTGDSMET_SYNTH_{uuid.uuid4().hex[:10]}")
     fiducials: dict[str, tuple[float, float]] = {}
@@ -109,14 +275,9 @@ def build_synthetic_layout(
             _add_cross_in_box(gf, layout, center)
             fiducials[name] = center
 
-    layout.add_ref(_rectangle(gf, 22.0, 24.0, 58.0, 28.0))
-    layout.add_ref(_rectangle(gf, 22.0, 32.0, 40.0, 36.0))
-    layout.add_ref(_rectangle(gf, 43.0, 32.0, 58.0, 36.0))
-    layout.add_ref(_rectangle(gf, 26.0, 40.0, 30.0, 46.0))
-    layout.add_ref(_rectangle(gf, 34.0, 40.0, 38.0, 46.0))
-    layout.add_ref(_rectangle(gf, 42.0, 40.0, 54.0, 44.0))
-    layout.add_ref(_ellipse(gf, (48.0, 18.0), (6.5, 3.2)))
-    layout.add_ref(_ellipse(gf, (30.0, 18.5), (3.0, 3.0)))
+    mask = _freeform_device_mask(pixel_size_um=0.05, seed=seed)
+    for points in _mask_to_polygons(mask, _DEVICE_ORIGIN_UM, 0.05):
+        layout.add_polygon(points, layer=_LAYER)
 
     gds_path.parent.mkdir(parents=True, exist_ok=True)
     layout.write_gds(gds_path)
@@ -138,23 +299,23 @@ def _process_mask(mask: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     rounded = cv2.morphologyEx(rounded, cv2.MORPH_OPEN, kernel)
 
     noise = rng.normal(0.0, 1.0, size=rounded.shape).astype(np.float32)
-    rough = cv2.GaussianBlur(noise, (0, 0), 1.6)
+    rough = cv2.GaussianBlur(noise, (0, 0), 1.8)
     dist = cv2.distanceTransform(rounded, cv2.DIST_L2, 3) - cv2.distanceTransform(
         1 - rounded, cv2.DIST_L2, 3
     )
-    perturbed = (dist + 0.55 * rough) > 0.0
+    perturbed = (dist + 0.42 * rough) > 0.0
     return perturbed.astype(np.uint8)
 
 
 def _height_map(mask: np.ndarray) -> np.ndarray:
-    """Convert a binary process mask into a smooth topographic height field."""
+    """Convert a binary process mask into a rounded photoresist-like height field."""
     binary = (mask > 0).astype(np.uint8)
     dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
     dist_out = cv2.distanceTransform(1 - binary, cv2.DIST_L2, 5)
     signed = dist_in - dist_out
-    # Soft sidewalls: a few pixels of slope rather than a binary step.
-    height = 0.5 * (1.0 + np.tanh(signed / 2.4))
-    height = cv2.GaussianBlur(height.astype(np.float32), (0, 0), 0.85)
+    # Wide, rounded sidewalls so SEM shading reads as topography rather than outlines.
+    height = 0.5 * (1.0 + np.tanh(signed / 3.8))
+    height = cv2.GaussianBlur(height.astype(np.float32), (0, 0), 1.15)
     return np.clip(height, 0.0, 1.0).astype(np.float32)
 
 
@@ -168,55 +329,62 @@ def _low_frequency_field(
     return field / scale
 
 
-def _surface_normals(height: np.ndarray, relief_px: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _surface_normals(
+    height: np.ndarray, relief_px: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     gy, gx = np.gradient(height * relief_px)
     nz = np.ones_like(height, dtype=np.float32)
     norm = np.sqrt(gx * gx + gy * gy + nz * nz)
-    return (-gx / norm).astype(np.float32), (-gy / norm).astype(np.float32), (nz / norm).astype(np.float32)
+    return (
+        (-gx / norm).astype(np.float32),
+        (-gy / norm).astype(np.float32),
+        (nz / norm).astype(np.float32),
+    )
 
 
 def render_sem_image(height: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Render a topographic SEM image with edge yield, shading, grain, and charging."""
-    nx, ny, nz = _surface_normals(height, relief_px=16.0)
-    light = np.array([-0.48, -0.62, 0.62], dtype=np.float32)
+    """Render a soft topographic SEM image with directional shading and charging."""
+    nx, ny, nz = _surface_normals(height, relief_px=11.0)
+    light = np.array([-0.40, -0.58, 0.71], dtype=np.float32)
     light /= float(np.linalg.norm(light))
     lambert = np.clip(nx * light[0] + ny * light[1] + nz * light[2], 0.0, 1.0)
-    se_yield = 1.0 / np.clip(nz, 0.22, 1.0)
 
-    # Topographic SEM: bright sidewalls, material contrast in patterned interiors, soft shadows.
-    image = 176.0 + 92.0 * (lambert - 0.70) + 58.0 * (se_yield - 1.0) - 28.0 * height
-    bloom = cv2.GaussianBlur((se_yield - 1.0).astype(np.float32), (0, 0), 1.7)
-    image += 34.0 * bloom
-    shadow = cv2.GaussianBlur(np.clip(-nx * 0.45 - ny * 0.65, 0.0, 1.0) * (1.0 - nz), (0, 0), 2.4)
-    image -= 34.0 * shadow
+    # Lab SEM: bright field, raised resist with gentle NW highlights and SE shadows.
+    image = 214.0 + 50.0 * (lambert - 0.76) - 8.0 * height
+    slope = np.clip(1.0 - nz, 0.0, 1.0)
+    image -= 12.0 * slope
 
-    grain = rng.normal(0.0, 1.0, size=height.shape).astype(np.float32)
-    image += 5.2 * cv2.GaussianBlur(grain, (0, 0), 0.7)
-    image += 11.0 * _low_frequency_field(height.shape, rng, sigma=18.0)
+    # Soft cast shadow down-right of raised features.
+    shadow = _shift_channel(height, 2.8, 3.0)
+    shadow = cv2.GaussianBlur(shadow.astype(np.float32), (0, 0), 2.7)
+    image -= 28.0 * shadow * (1.0 - 0.46 * height)
 
     yy, xx = np.mgrid[: height.shape[0], : height.shape[1]].astype(np.float32)
-    # Gentle collector illumination falloff across the field.
-    image += 10.0 * (0.55 - xx / max(height.shape[1] - 1, 1))
-    image += 6.0 * (yy / max(height.shape[0] - 1, 1) - 0.45)
+    x_n = xx / max(height.shape[1] - 1, 1)
+    y_n = yy / max(height.shape[0] - 1, 1)
+    image += 8.0 * (0.50 - x_n)
+    image += 6.0 * (0.40 - y_n)
 
-    # Charging: a soft dark lobe on the right of the field, as in the lab SEM.
-    cx = 0.64 * height.shape[1]
-    cy = 0.40 * height.shape[0]
-    charging = np.exp(
-        -(
-            ((xx - cx) / (0.24 * height.shape[1])) ** 2
-            + ((yy - cy) / (0.28 * height.shape[0])) ** 2
-        )
+    # Charging: a broad dark cloud over the right half of the device, as in the lab SEM.
+    cx = 0.70 * height.shape[1]
+    cy = 0.50 * height.shape[0]
+    lobe = np.exp(
+        -(((xx - cx) / (0.32 * height.shape[1])) ** 2 + ((yy - cy) / (0.38 * height.shape[0])) ** 2)
     )
-    image -= 30.0 * charging * (0.25 + 0.75 * np.clip(height + 0.35 * (se_yield - 1.0), 0.0, 1.0))
+    charging = np.clip(lobe, 0.0, 1.0)
+    image -= 88.0 * charging * (1.0 - 0.50 * height)
 
-    image = cv2.GaussianBlur(image.astype(np.float32), (0, 0), 1.15)
+    grain = rng.normal(0.0, 1.0, size=height.shape).astype(np.float32)
+    image += 1.7 * cv2.GaussianBlur(grain, (0, 0), 0.65)
+    image += 3.4 * _low_frequency_field(height.shape, rng, sigma=22.0)
+
+    image = cv2.GaussianBlur(image.astype(np.float32), (0, 0), 1.20)
     scan = rng.normal(0.0, 1.0, size=(height.shape[0], 1)).astype(np.float32)
-    image += 2.1 * scan
-    image = np.clip(image, 1.0, 255.0)
+    image += 1.1 * scan
+    image = np.clip(image, 78.0, 242.0)
     poisson = rng.poisson(np.clip(image, 1.0, 255.0)).astype(np.float32)
-    noisy = 0.58 * poisson + 0.42 * image
-    noisy += rng.normal(0.0, 1.8, size=height.shape)
+    noisy = 0.72 * image + 0.28 * poisson
+    noisy += rng.normal(0.0, 0.9, size=height.shape)
     gray = np.clip(noisy, 0, 255).astype(np.uint8)
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
@@ -233,30 +401,34 @@ def _shift_channel(channel: np.ndarray, dx: float, dy: float) -> np.ndarray:
 
 
 def render_phase_image(height: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Render a cross-phase / DIC-like image with halo and chromatic edge fringes."""
-    gy, gx = np.gradient(height)
-    theta = np.deg2rad(32.0)
+    """Render a pale phase-contrast / DIC image with halo and chromatic edge fringes."""
+    soft = cv2.GaussianBlur(height.astype(np.float32), (0, 0), 1.45)
+    gy, gx = np.gradient(soft)
+    theta = np.deg2rad(34.0)
     shear = np.cos(theta) * gx + np.sin(theta) * gy
+    halo = soft - cv2.GaussianBlur(soft, (0, 0), 7.8)
     edge = np.hypot(gx, gy)
-    edge_n = edge / (float(np.percentile(edge, 99.2)) + 1e-6)
-    halo = height - cv2.GaussianBlur(height, (0, 0), 8.5)
-    gray = 168.0 + 22.0 * height - 78.0 * np.clip(edge_n, 0.0, 1.5)
-    gray += 62.0 * np.tanh(6.2 * shear)
-    gray += 40.0 * halo
-    gray += 9.0 * _low_frequency_field(height.shape, rng, sigma=18.0)
-    gray += 4.5 * _low_frequency_field(height.shape, rng, sigma=6.0)
-    gray = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 0.8)
-    gray = np.clip(gray, 1.0, 255.0)
+    edge_n = edge / (float(np.percentile(edge, 99.4)) + 1e-6)
 
-    red = _shift_channel(gray, 2.4, 0.45)
+    # Lab optical: pale field, brighter resist, phase halo, DIC, chromatic edges.
+    gray = 185.0 + 18.0 * soft
+    gray += 42.0 * np.tanh(6.6 * shear)
+    gray += 50.0 * halo
+    gray -= 15.0 * np.clip(edge_n, 0.0, 1.2)
+    gray += 2.8 * _low_frequency_field(height.shape, rng, sigma=20.0)
+    gray += 1.4 * _low_frequency_field(height.shape, rng, sigma=7.0)
+    gray = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 1.10)
+    gray = np.clip(gray, 124.0, 237.0)
+
+    red = _shift_channel(gray, 2.6, 0.40)
     green = gray
-    blue = _shift_channel(gray, -2.6, -0.50)
+    blue = _shift_channel(gray, -2.7, -0.45)
     color = np.stack([blue, green, red], axis=-1)
-    # Pale blue-lavender background like the lab optical image.
-    color[:, :, 0] = np.clip(color[:, :, 0] + 22.0, 0, 255)
-    color[:, :, 1] = np.clip(color[:, :, 1] + 8.0, 0, 255)
+    # Match the lab optical channel balance: B > G > R, pale blue-lavender.
+    color[:, :, 0] = np.clip(color[:, :, 0] + 24.0, 0, 255)
+    color[:, :, 1] = np.clip(color[:, :, 1] + 1.0, 0, 255)
     color[:, :, 2] = np.clip(color[:, :, 2] - 8.0, 0, 255)
-    noise = rng.normal(0.0, 1.8, size=color.shape).astype(np.float32)
+    noise = rng.normal(0.0, 1.1, size=color.shape).astype(np.float32)
     return np.clip(color + noise, 0, 255).astype(np.uint8)
 
 
@@ -297,7 +469,7 @@ def _warp_to_microscope(
     )
     scope_to_design = np.linalg.inv(design_to_scope)
     border: int | tuple[int, int, int] = (
-        188 if image.ndim == 2 else ((196, 184, 168) if mode == "phase" else (186, 186, 186))
+        188 if image.ndim == 2 else ((214, 190, 181) if mode == "phase" else (214, 214, 214))
     )
     warped = cv2.warpAffine(
         image,
@@ -337,9 +509,14 @@ def _warp_to_microscope(
     return warped, scope_to_gds, pixel_size_um
 
 
-def _write_config(path: Path, expected_size_px: float, with_fiducials: bool) -> None:
+def _write_config(
+    path: Path,
+    expected_size_px: float,
+    with_fiducials: bool,
+    pixel_size_um: float,
+) -> None:
     payload = {
-        "pixel_size_nm_per_px": 40.0,
+        "pixel_size_nm_per_px": round(float(pixel_size_um) * 1000.0, 3),
         "fiducial_spec": {
             "expected_size_px": round(float(expected_size_px), 2),
             "search_radius_px": round(float(max(24.0, 0.35 * expected_size_px)), 2),
@@ -369,7 +546,7 @@ def generate_synthetic_demo(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     gds_path = out_dir / "design.gds"
-    fiducials = build_synthetic_layout(gds_path, with_fiducials=with_fiducials)
+    fiducials = build_synthetic_layout(gds_path, with_fiducials=with_fiducials, seed=seed)
 
     rng = np.random.default_rng(seed)
     raster_pixel_um = 0.04
@@ -391,7 +568,12 @@ def generate_synthetic_demo(
 
     expected_size_px = _FIDUCIAL_BOX_UM / max(sem_pixel_um, 1e-6)
     config_path = out_dir / "config.yaml"
-    _write_config(config_path, expected_size_px, with_fiducials=with_fiducials)
+    _write_config(
+        config_path,
+        expected_size_px,
+        with_fiducials=with_fiducials,
+        pixel_size_um=sem_pixel_um,
+    )
 
     fiducials_gds_path = out_dir / "fiducials_gds.csv"
     with fiducials_gds_path.open("w", encoding="utf-8", newline="") as handle:

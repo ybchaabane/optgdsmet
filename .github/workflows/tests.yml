@@ -16,11 +16,11 @@ jobs:
         run: uv run ruff check src tests
       - name: Test
         run: uv run pytest
-      - name: SEM demo
+      - name: Synthetic SEM demo
         run: >
           uv run optgdsmet run
-          --image examples/img_001.tif
-          --gds examples/design.gds
-          --config examples/config.yaml
-          --out out/sem_demo
+          --image examples/synthetic/img_sem.png
+          --gds examples/synthetic/design.gds
+          --config examples/synthetic/config.yaml
+          --out out/synth_sem_demo
           --enable-cd

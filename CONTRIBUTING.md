@@ -17,4 +17,4 @@ uv run pytest
 
 ## Demos
 
-Use the cropped assets in `examples/`. Do not commit run outputs; write them under `out/`.
+Use the synthetic assets in `examples/synthetic/`. Do not commit run outputs; write them under `out/`. Representative report subsets belong in `docs/reports/` and should be copied from actual runs.

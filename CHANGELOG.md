@@ -8,4 +8,4 @@ First public release of optgdsmet.
 - Compare printed geometry with the design and write overlay, XOR/IoU, optional CD/gap metrics, fab-rule min thickness/gap/radius, and `loop_handoff.json`.
 - Crop fiducial boxes out of collective device scores, including CD and gap medians, and keep the marks as separate control measurements.
 - Put a scale bar, color key, and summary metrics under review images.
-- Include cropped SEM and optical demo images, a stepwise GUI, and a synthetic SEM / phase-contrast generator.
+- Include a synthetic SEM / phase-contrast demo, a stepwise GUI, and derived experimental overlays from laboratory images. Raw laboratory images and the corresponding layout are not redistributed.

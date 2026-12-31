@@ -427,7 +427,7 @@ Headline IoU, Dice, and XOR in `metrics_summary.csv` and `loop_handoff.json` are
 ## 7. Configuration File Reference
 
 ```yaml
-pixel_size_nm_per_px: 25.0 # Physical pixel size — must match microscope calibration
+pixel_size_nm_per_px: 76.949 # Public synthetic demo. Experimental lab runs used 25.0. Must match microscope calibration.
 
 fiducial_spec:
     expected_size_px: 100.0 # Cross arm length template size in pixels
@@ -475,7 +475,7 @@ src/optgdsmet/
 
 **Registration quality** (`registration/transform.json`, `loop_handoff.json`):
 
-- `overlay_median_edge_residual_um` — median distance from detected image edges to the design boundary after warp. This is the primary alignment metric. On the SEM demo it is about 0.14 µm.
+- `overlay_median_edge_residual_um` — median distance from detected image edges to the design boundary after warp. This is the primary alignment metric. Units: µm. On the experimental SEM run it is 0.137 µm. On the public synthetic SEM demo it is 0.000 µm.
 - `overlay_p95_edge_residual_um` — 95th-percentile overlay residual. SEM edge bloom can keep this higher than the median.
 - `triangle_scale_ratio` / `triangle_angle_error_deg` — consistency of the three-fiducial triangle after the fit.
 - `rms_um` — RMS of fiducial residuals. A 3-point affine can drive this near zero even when the overlay is imperfect, so do not use it alone.
@@ -498,14 +498,18 @@ src/optgdsmet/
 
 **XOR / global bias** (`metrology/compare/compare_metrics.csv`):
 
-- IoU and Dice compare printed geometry with the design. They measure process fidelity, not alignment. A well-aligned but process-shifted print can land near IoU 0.5, as on the lab demo.
+- IoU and Dice compare printed geometry with the design. They measure process fidelity, not alignment. A well-aligned but process-shifted print can land near IoU 0.5. Experimental SEM device IoU is 0.585. The public synthetic SEM demo device IoU is 0.388, because printed-mask extraction fills narrow freeform gaps.
 - Read device IoU from `metrics_summary.csv`. The compare CSV is the full-layout score and will sit lower when fiducial boxes are included.
 - `best_fit_bias_um` is the single most robust number for process bias; its sign convention matches `edge_distance_signed_mean_um`.
 
 **CD bias** (`metrology/cd_metrics.csv`):
 
-- `width_bias_um` positive = features printed wider than designed.
+- `width_bias_um` = measured width minus design width. Units: µm.
+- Positive `width_bias_um` = features printed wider than designed.
+- Negative `width_bias_um` = features printed narrower than designed.
+- Experimental SEM device median CD bias is −0.449 µm.
 - Large `measured_width_std_um` relative to `design_width_um` indicates line-width roughness or CD non-uniformity.
+- CD sampling looks for straight sites. Freeform curves are better judged with overlay residual, IoU, edge bias, and the fab-rule maps.
 
 **Corner rounding** (`metrology/compare/corner_tip_metrics.csv`):
 
@@ -518,7 +522,21 @@ src/optgdsmet/
 
 ## 10. Limitations
 
-- Raster metrics use the config pixel size. The lab demos run at 25 nm/px.
+- Raster metrics use the config pixel size. The experimental lab runs use 25 nm/px. The public synthetic demo uses about 77 nm/px.
 - SEM edge bloom keeps overlay p95 above the median even when the median overlay is good.
 - Printed GDS extraction writes outer outlines, so holes are measured on `printed_mask.png`.
 - CD and gap sampling is built around straight rectangular sites. Freeform inverse-design curves are better judged with overlay residual, IoU, edge bias, and the fab-rule maps.
+
+## 11. Evidence classes
+
+- **Experimentally demonstrated:** laboratory SEM and optical images of a fabricated freeform structure, aligned and compared with the corresponding GDS. Derived overlays and report subsets are public; the raw images and layout are not redistributed.
+- **Synthetically validated:** the public freeform demo, with rendered SEM and phase-contrast images and a matching original GDS.
+- **Theoretically supported:** the file contract for `loop_handoff.json` as a compare-step output. Downstream simulation remains user-supplied.
+- **Unsupported:** treating the CD table as a complete freeform linewidth map, or treating a 3-point fiducial RMS as a substitute for overlay residual.
+
+## 12. Modalities, geometry, and fiducials
+
+- Inputs: 8-bit SEM or optical / phase-contrast microscope images, plus a GDS layout.
+- Geometry: dense freeform integrated-optics layouts are the intended case. Rectilinear test structures also run.
+- Fiducials: optional cross-in-box marks. The public demo uses three marks at top-left, bottom-left, and bottom-right. If fewer than three marks are found, contour registration is used.
+- Assumptions: image and GDS show the same structure; config pixel size is close enough for the working raster; printed features have enough local contrast for edge detection.

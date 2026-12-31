@@ -1,0 +1,122 @@
+{
+  "schema": "optgdsmet.handoff.v1",
+  "pipeline_version": "0.1.0",
+  "generated_utc": "2026-12-31T22:44:47.481545+00:00",
+  "loop_role": "compare_design_to_fabrication",
+  "inputs": {
+    "image": "examples/synthetic/img_phase.png",
+    "gds": "examples/synthetic/design.gds",
+    "config": "examples/synthetic/config.yaml"
+  },
+  "registration": {
+    "rms_um": 1.7741996857766709e-06,
+    "overlay_median_edge_residual_um": 0.0,
+    "overlay_p95_edge_residual_um": 0.07348629087209702,
+    "triangle_scale_ratio": 1.0005115563794458,
+    "triangle_angle_error_deg": 0.03246683100436698,
+    "pixel_size_um": 0.076949,
+    "model": "affine+contour"
+  },
+  "metrics": {
+    "edge_distance_signed_mean_um": "5.119049",
+    "edge_distance_signed_median_um": "5.836215",
+    "edge_distance_mean_abs_um": "5.157792",
+    "edge_distance_median_abs_um": "5.836215",
+    "edge_distance_p95_abs_um": "10.933966",
+    "edge_distance_max_abs_um": "12.066875",
+    "edge_count": "4332",
+    "edge_inside_count": "954",
+    "edge_outside_count": "3378",
+    "cd_bias_mean_um": "-2.193753",
+    "cd_bias_median_um": "-2.772716",
+    "cd_bias_std_um": "2.315451",
+    "cd_bias_nm": "-2193.752768",
+    "cd_feature_count": "14",
+    "gap_bias_mean_um": "2.472842",
+    "gap_bias_median_um": "2.257960",
+    "gap_bias_nm": "2472.841609",
+    "gap_count": "5",
+    "global_best_fit_bias_um": "0.300000",
+    "global_best_fit_bias_nm": "300.000000",
+    "xor_area_um2": "917.203682",
+    "iou": "0.411206",
+    "dice": "0.582772",
+    "corner_rounding_proxy_mean_um": "nan",
+    "corner_rounding_proxy_nm": "nan",
+    "island_count": "11",
+    "island_present_count": "6",
+    "island_mean_overlap_ratio": "0.507405",
+    "island_mean_centroid_shift_um": "0.130669",
+    "hole_count": "57",
+    "hole_present_count": "7",
+    "hole_mean_overlap_ratio": "0.112566",
+    "hole_mean_centroid_shift_um": "0.058827",
+    "design_min_thickness_um": "0.153898",
+    "design_p5_thickness_um": "0.153898",
+    "design_min_gap_um": "0.153898",
+    "design_p5_gap_um": "0.153898",
+    "design_min_radius_um": "0.051702",
+    "design_min_radius_abs_um": "0.004393",
+    "design_min_area_um2": "1.575026",
+    "design_min_hole_area_um2": "0.023685",
+    "print_min_thickness_um": "0.307796",
+    "print_p5_thickness_um": "0.615592",
+    "print_min_gap_um": "0.461694",
+    "print_p5_gap_um": "0.461694",
+    "print_min_radius_um": "0.114863",
+    "print_min_radius_abs_um": "0.080016",
+    "print_min_area_um2": "2.877678",
+    "print_min_hole_area_um2": "0.148029",
+    "min_thickness_delta_um": "0.153898",
+    "min_gap_delta_um": "0.307796",
+    "min_radius_delta_um": "0.063161",
+    "fiducial_iou": "0.767170",
+    "fiducial_min_thickness_um": "1.231184",
+    "fiducial_overlay_median_um": "0.000000",
+    "iou_with_fiducials": "0.383835"
+  },
+  "compare": {
+    "xor_area": "1058.3996002286",
+    "xor_area_fraction": "0.6161653065",
+    "intersection_area": "659.3206107727",
+    "union_area": "1717.7202110012",
+    "iou": "0.3838346935",
+    "dice": "0.5547406715",
+    "best_fit_bias": "0.3000000000",
+    "best_fit_xor_area": "780.5001769066"
+  },
+  "artifacts": {
+    "warped_image": "out/synth_phase_demo/registration/warped_to_gds.png",
+    "warped_image_full": "out/synth_phase_demo/registration/warped_to_gds_full.png",
+    "qc_overlay": "out/synth_phase_demo/qc/qc_overlay.png",
+    "qc_report": "out/synth_phase_demo/qc/qc_report.html",
+    "printed_gds": "out/synth_phase_demo/metrology/printed_from_image.gds",
+    "printed_mask": "out/synth_phase_demo/metrology/printed_mask.png",
+    "metrics_summary": "out/synth_phase_demo/metrics_summary.csv",
+    "metrics_per_feature": "out/synth_phase_demo/metrics_per_feature.csv",
+    "fab_rules_summary": "out/synth_phase_demo/metrology/fab_rules/fab_rules_summary.csv",
+    "fab_rules_samples": "out/synth_phase_demo/metrology/fab_rules/fab_rules_samples.csv",
+    "fiducial_controls": "out/synth_phase_demo/metrology/fab_rules/fiducial_controls.csv",
+    "fiducial_cd_metrics": "out/synth_phase_demo/metrology/fiducial_cd_metrics.csv",
+    "fiducial_gap_metrics": "out/synth_phase_demo/metrology/fiducial_gap_metrics.csv",
+    "transform": "out/synth_phase_demo/registration/transform.json"
+  },
+  "next_stages": {
+    "performance_estimation": {
+      "consumes": [
+        "artifacts.printed_gds",
+        "artifacts.warped_image",
+        "inputs.gds"
+      ],
+      "produces": "simulation results for as-built vs design geometry"
+    },
+    "design_update": {
+      "consumes": [
+        "metrics",
+        "compare",
+        "artifacts.printed_gds"
+      ],
+      "produces": "revised layout or process targets"
+    }
+  }
+}

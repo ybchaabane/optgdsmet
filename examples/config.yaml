@@ -1,0 +1,15 @@
+pixel_size_nm_per_px: 76.949
+fiducial_spec:
+  expected_size_px: 103.97
+  search_radius_px: 36.39
+  min_contrast: 0.08
+  min_score: 0.25
+  max_detections: 3
+  expected_count: 3
+  corner_mode: tl_bl_br
+  exclude_bottom_frac: 0.0
+thresholds:
+  binarization: 0.5
+  xor_bias_step_nm: 2.0
+  corner_window_px: 7.0
+  ecc_refine: 0

@@ -11,10 +11,10 @@ from optgdsmet.config import PipelineConfig, load_config
 
 def test_load_config_returns_pipeline_config() -> None:
     """Loader should parse the example config into a dataclass instance."""
-    cfg = load_config(Path("examples/config.yaml"))
+    cfg = load_config(Path("examples/synthetic/config.yaml"))
     assert isinstance(cfg, PipelineConfig)
-    assert cfg.pixel_size_nm_per_px == 25.0
-    assert cfg.fiducial_spec.expected_size_px == 100.0
+    assert cfg.pixel_size_nm_per_px == 76.949
+    assert cfg.fiducial_spec.expected_size_px == 103.97
     assert cfg.fiducial_spec.expected_count == 3
     assert cfg.fiducial_spec.corner_mode == "tl_bl_br"
 
