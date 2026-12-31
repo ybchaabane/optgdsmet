@@ -26,6 +26,9 @@ dev = [
 gui = [
     "dash>=2.18.0",
 ]
+synth = [
+    "gdsfactory>=9.40,<10",
+]
 
 [project.scripts]
 optgdsmet = "optgdsmet.cli.main:main"
