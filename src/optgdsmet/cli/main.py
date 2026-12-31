@@ -50,6 +50,7 @@ from optgdsmet.registration.alignment import (
     validate_alignment,
     warp_image_to_gds,
 )
+from optgdsmet.registration.quality import measure_overlay_quality
 from optgdsmet.reports.outputs import (
     write_metrics_csv,
     write_overlay_image,
@@ -142,6 +143,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--enable-cd",
         action="store_true",
         help="Enable design-guided CD/gap metrology step.",
+    )
+    run_parser.add_argument(
+        "--ecc-refine",
+        action="store_true",
+        help="Force ECC refinement after fiducial registration.",
+    )
+    run_parser.add_argument(
+        "--ecc-iterations",
+        type=int,
+        default=100,
+        help="Max iterations for ECC refinement.",
     )
     run_parser.add_argument(
         "--cd-layer",
@@ -1212,35 +1224,6 @@ def main(argv: list[str] | None = None) -> int:
 
         bbox_um = ingested_bbox
 
-        if bool(cfg.thresholds.get("ecc_refine", 0.0)) or bool(
-            cfg.thresholds.get("ecc_refine_enabled", 0.0)
-        ):
-            logger.info("Applying ECC refinement from config")
-            design_polys = read_gds_polygons(args.gds)
-            design_raster = rasterize_polygons_cached(
-                design_polys,
-                pixel_size_um=cfg_pixel_size_um,
-                bbox_um=bbox_um,
-                cache_dir=debug_dir / ".cache_raster",
-                cache_tag=f"{args.gds}:{bbox_um}:{cfg_pixel_size_um}",
-            )
-            fit_transform, ecc_cc = refine_affine_with_ecc(
-                image=image,
-                transform_px_to_um=fit.transform_px_to_um,
-                design_mask_gds_frame=design_raster.mask * 255,
-                bbox_um=bbox_um,
-                pixel_size_um=cfg_pixel_size_um,
-                number_of_iterations=100,
-            )
-            fit = fit.__class__(
-                transform_px_to_um=fit_transform,
-                inlier_mask=fit.inlier_mask,
-                residuals=fit.residuals,
-            )
-            logger.info(
-                "ECC correlation coefficient: %.6f", ecc_cc if np.isfinite(ecc_cc) else float("nan")
-            )
-
         pixel_size_um = estimate_pixel_size_um(fit.transform_px_to_um)
         logger.info(
             "Warp pixel size estimated from affine: %.6f um/px (config: %.6f um/px)",
@@ -1271,6 +1254,92 @@ def main(argv: list[str] | None = None) -> int:
         warped = warp_image_to_gds(
             image_overlay, fit.transform_px_to_um, bbox_um=bbox_um, pixel_size_um=pixel_size_um
         )
+        design_overlay_raster = rasterize_polygons_cached(
+            ingested_polys,
+            pixel_size_um=pixel_size_um,
+            bbox_um=bbox_um,
+            cache_dir=debug_dir / ".cache_raster",
+            cache_tag=f"{args.gds}:{bbox_um}:{pixel_size_um}:overlay_quality",
+        )
+        image_fiducials_um = points_apply_transform(matched_image_px, fit.transform_px_to_um)
+        overlay_quality = measure_overlay_quality(
+            warped.warped_image,
+            design_overlay_raster.mask,
+            pixel_size_um,
+            image_fiducials_um=image_fiducials_um,
+            gds_fiducials_um=matched.gds_um,
+        )
+        logger.info(
+            "Overlay quality: median_edge=%.4f µm  p95_edge=%.4f µm  triangle_scale=%.4f  angle_err=%.3f deg",
+            overlay_quality.median_edge_residual_um,
+            overlay_quality.p95_edge_residual_um,
+            overlay_quality.triangle_scale_ratio,
+            overlay_quality.triangle_angle_error_deg,
+        )
+
+        ecc_enabled = bool(getattr(args, "ecc_refine", False)) or bool(
+            cfg.thresholds.get("ecc_refine", 0.0)
+        ) or bool(cfg.thresholds.get("ecc_refine_enabled", 0.0))
+        if (
+            not ecc_enabled
+            and np.isfinite(overlay_quality.median_edge_residual_um)
+            and overlay_quality.median_edge_residual_um > 0.20
+        ):
+            logger.info(
+                "Median overlay residual %.4f µm exceeds 0.20 µm; attempting ECC refinement",
+                overlay_quality.median_edge_residual_um,
+            )
+            ecc_enabled = True
+        if ecc_enabled:
+            refined_transform, ecc_cc = refine_affine_with_ecc(
+                image=image_overlay,
+                transform_px_to_um=fit.transform_px_to_um,
+                design_mask_gds_frame=design_overlay_raster.mask * 255,
+                bbox_um=bbox_um,
+                pixel_size_um=pixel_size_um,
+                number_of_iterations=int(getattr(args, "ecc_iterations", 100) or 100),
+            )
+            warped_ecc = warp_image_to_gds(
+                image_overlay,
+                refined_transform,
+                bbox_um=bbox_um,
+                pixel_size_um=pixel_size_um,
+            )
+            ecc_quality = measure_overlay_quality(
+                warped_ecc.warped_image,
+                design_overlay_raster.mask,
+                pixel_size_um,
+                image_fiducials_um=points_apply_transform(matched_image_px, refined_transform),
+                gds_fiducials_um=matched.gds_um,
+            )
+            improved = (
+                np.isfinite(ecc_quality.median_edge_residual_um)
+                and (
+                    not np.isfinite(overlay_quality.median_edge_residual_um)
+                    or ecc_quality.median_edge_residual_um
+                    <= overlay_quality.median_edge_residual_um + 1e-6
+                )
+            )
+            if improved:
+                logger.info(
+                    "ECC accepted (cc=%.4f): median overlay %.4f -> %.4f µm",
+                    ecc_cc if np.isfinite(ecc_cc) else float("nan"),
+                    overlay_quality.median_edge_residual_um,
+                    ecc_quality.median_edge_residual_um,
+                )
+                fit = fit.__class__(
+                    transform_px_to_um=refined_transform,
+                    inlier_mask=fit.inlier_mask,
+                    residuals=fit.residuals,
+                )
+                warped = warped_ecc
+                overlay_quality = ecc_quality
+            else:
+                logger.warning(
+                    "ECC rejected: median overlay %.4f µm did not improve %.4f µm",
+                    ecc_quality.median_edge_residual_um,
+                    overlay_quality.median_edge_residual_um,
+                )
         _render_warped_fiducials_debug(
             warped_image=warped.warped_image,
             image_points_px=matched_image_px,
@@ -1326,6 +1395,10 @@ def main(argv: list[str] | None = None) -> int:
             "num_points": int(len(matched.ids)),
             "registration_model": selected_model,
             "weighted_refine": bool(args.weighted_refine),
+            "overlay_median_edge_residual_um": float(overlay_quality.median_edge_residual_um),
+            "overlay_p95_edge_residual_um": float(overlay_quality.p95_edge_residual_um),
+            "triangle_scale_ratio": float(overlay_quality.triangle_scale_ratio),
+            "triangle_angle_error_deg": float(overlay_quality.triangle_angle_error_deg),
             "pixel_size_um": float(pixel_size_um),
             "bbox_um": {
                 "xmin": bbox_um[0],
@@ -1480,16 +1553,19 @@ def main(argv: list[str] | None = None) -> int:
         compare_dir = met_dir / "compare"
         printed_gds = met_dir / "printed_from_image.gds"
         printed_mask = met_dir / "printed_mask.png"
+        compare_result = None
         if not args.skip_printed_gds:
+            design_prior_path = debug_dir / "gds_ingested.png"
             extract_printed_gds_from_warped(
                 warped_image_path=warped_path,
                 out_gds_path=printed_gds,
                 debug_mask_path=printed_mask,
                 transform_json_path=transform_path,
+                design_prior_mask_path=design_prior_path if design_prior_path.exists() else None,
                 layer=101,
             )
             compare_step = max(0.02, float(cfg.thresholds.get("xor_bias_step_nm", 50.0) / 1000.0))
-            compare_gds_files(
+            compare_result = compare_gds_files(
                 gds_a=args.gds,
                 gds_b=printed_gds,
                 out_dir=compare_dir,
@@ -1636,26 +1712,40 @@ def main(argv: list[str] | None = None) -> int:
         # ------------------------------------------------------------------ #
         logger.info("Aggregating fabrication metrics")
         _printed_mask_arr = None
-        if not args.skip_printed_gds:
+        metrics_design_mask = design_full_raster.mask
+        metrics_bbox = bbox_full_um
+        metrics_warped = warped_full.warped_image
+        if not args.skip_printed_gds and printed_gds.exists():
+            printed_polys = read_gds_polygons(printed_gds)
+            printed_full = rasterize_polygons_cached(
+                printed_polys,
+                pixel_size_um=pixel_size_um,
+                bbox_um=bbox_full_um,
+                cache_dir=debug_dir / ".cache_raster",
+                cache_tag=f"{printed_gds}:{bbox_full_um}:{pixel_size_um}:printed_full",
+            )
+            _printed_mask_arr = (printed_full.mask > 0).astype(np.uint8) * 255
+        elif not args.skip_printed_gds:
             _pm_path = met_dir / "printed_mask.png"
             if _pm_path.exists():
-                import cv2 as _cv2_metrics  # noqa: PLC0415
-
-                _printed_mask_arr = _cv2_metrics.imread(
-                    str(_pm_path), _cv2_metrics.IMREAD_GRAYSCALE
-                )
+                _printed_mask_arr = cv2.imread(str(_pm_path), cv2.IMREAD_GRAYSCALE)
+                metrics_design_mask = design_overlay_raster.mask
+                metrics_bbox = bbox_um
+                metrics_warped = warped.warped_image
 
         _cd_feats = kept_cd_features if args.enable_cd else None
         _cd_gaps_kept = kept_cd_gaps if args.enable_cd else None
 
         fab_metrics = compute_metrics(
-            warped_image=warped_full.warped_image,
-            design_mask=design_full_raster.mask,
+            warped_image=metrics_warped,
+            design_mask=metrics_design_mask,
             pixel_size_um=pixel_size_um,
-            bbox_um=bbox_full_um,
+            bbox_um=metrics_bbox,
             printed_mask=_printed_mask_arr,
             feature_measurements=_cd_feats,
             gap_measurements=_cd_gaps_kept,
+            gds_compare_result=compare_result,
+            edge_distance_summary=edge_distance.summary,
         )
 
         metrics_summary_csv = out_dir / "metrics_summary.csv"
@@ -1783,6 +1873,15 @@ def main(argv: list[str] | None = None) -> int:
             )
         manifest = _write_run_metrics_manifest(out_dir, metric_entries)
         print(f"metrics_metadata.json: {manifest}")
+        from optgdsmet.pipeline import write_loop_handoff
+
+        handoff_path = write_loop_handoff(
+            out_dir=out_dir,
+            image_path=args.image,
+            gds_path=args.gds,
+            config_path=args.config,
+        )
+        print(f"loop_handoff.json: {handoff_path}")
         return 0
 
     if args.command == "gds-rasterize":
