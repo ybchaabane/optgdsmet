@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 
 import cv2
 import numpy as np
@@ -291,6 +292,49 @@ def _select_three_corners(
     return sorted(detections, key=lambda d: d.score, reverse=True)[: min(3, len(detections))]
 
 
+def _triangle_is_plausible(detections: list[_Candidate]) -> bool:
+    """Reject near-collinear or tiny 3-mark sets before registration."""
+    if len(detections) != 3:
+        return False
+    pts = np.array([[d.x_px, d.y_px] for d in detections], dtype=np.float64)
+    sides = np.array(
+        [
+            float(np.linalg.norm(pts[1] - pts[0])),
+            float(np.linalg.norm(pts[2] - pts[1])),
+            float(np.linalg.norm(pts[0] - pts[2])),
+        ],
+        dtype=np.float64,
+    )
+    if float(np.min(sides)) < 8.0:
+        return False
+    area = 0.5 * abs(
+        float(
+            pts[0, 0] * (pts[1, 1] - pts[2, 1])
+            + pts[1, 0] * (pts[2, 1] - pts[0, 1])
+            + pts[2, 0] * (pts[0, 1] - pts[1, 1])
+        )
+    )
+    return area > 0.05 * float(np.max(sides) ** 2)
+
+
+def _best_plausible_triangle(detections: list[_Candidate]) -> list[_Candidate] | None:
+    """Pick the highest-scoring non-degenerate triangle from extra candidates."""
+    if len(detections) < 3:
+        return None
+    ranked = sorted(detections, key=lambda d: d.score, reverse=True)[:12]
+    best: list[_Candidate] | None = None
+    best_score = -1.0
+    for comb in combinations(range(len(ranked)), 3):
+        picks = [ranked[i] for i in comb]
+        if not _triangle_is_plausible(picks):
+            continue
+        score = float(sum(d.score for d in picks))
+        if score > best_score:
+            best_score = score
+            best = picks
+    return best
+
+
 def detect_fiducials(image: np.ndarray, config: FiducialSpec) -> list[FiducialDetection]:
     """Detect cross-in-box fiducials and return subpixel centers with confidence."""
     if config.expected_size_px <= 0:
@@ -331,6 +375,14 @@ def detect_fiducials(image: np.ndarray, config: FiducialSpec) -> list[FiducialDe
             image_shape=(gray.shape[0], gray.shape[1]),
             exclude_bottom_frac=config.exclude_bottom_frac,
         )
+        if len(picked) == 3 and not _triangle_is_plausible(picked):
+            replacement = _best_plausible_triangle(deduped)
+            if replacement is not None:
+                picked = _select_three_corners(
+                    replacement,
+                    image_shape=(gray.shape[0], gray.shape[1]),
+                    exclude_bottom_frac=config.exclude_bottom_frac,
+                )
     else:
         picked = deduped
 

@@ -7,6 +7,8 @@ import numpy as np
 
 from optgdsmet.config import FiducialSpec
 from optgdsmet.vision.fiducials import (
+    _Candidate,
+    _triangle_is_plausible,
     detect_fiducials,
     extract_fiducial_geometry,
     refine_fiducial_centers,
@@ -124,3 +126,18 @@ def test_extract_fiducial_geometry_has_offsets_and_contrast() -> None:
     assert geom[0].id == "TL"
     assert geom[0].box_w_px > 0 and geom[0].box_h_px > 0
     assert 0.0 <= geom[0].local_contrast <= 1.0
+
+
+def test_triangle_plausibility_rejects_collinear_marks() -> None:
+    good = [
+        _Candidate(10.0, 10.0, 0.9, (0, 0, 20, 20)),
+        _Candidate(10.0, 80.0, 0.9, (0, 0, 20, 20)),
+        _Candidate(90.0, 80.0, 0.9, (0, 0, 20, 20)),
+    ]
+    bad = [
+        _Candidate(10.0, 10.0, 0.9, (0, 0, 20, 20)),
+        _Candidate(40.0, 12.0, 0.9, (0, 0, 20, 20)),
+        _Candidate(80.0, 11.0, 0.9, (0, 0, 20, 20)),
+    ]
+    assert _triangle_is_plausible(good)
+    assert not _triangle_is_plausible(bad)
