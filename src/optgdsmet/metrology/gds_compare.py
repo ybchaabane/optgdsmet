@@ -14,6 +14,7 @@ from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 from shapely.ops import unary_union
 
 from optgdsmet.gds.layout import read_gds_polygons
+from optgdsmet.gds.rasterize import rasterize_polygons
 from optgdsmet.io.metadata import write_metrics_metadata
 
 
@@ -94,6 +95,55 @@ def _sweep_biases(
         biases = np.linspace(start_um, stop_um, max_steps, dtype=np.float64)
         return biases
     return start_um + step_um * np.arange(n, dtype=np.float64)
+
+
+def _compare_raster_pitch_um(
+    bounds: tuple[float, float, float, float],
+    *,
+    max_side_px: int = 2048,
+    min_pitch_um: float = 0.005,
+) -> float:
+    """Choose a compare raster pitch that keeps the longest side bounded."""
+    minx, miny, maxx, maxy = bounds
+    span = max(float(maxx - minx), float(maxy - miny), float(min_pitch_um))
+    return max(float(min_pitch_um), span / float(max_side_px))
+
+
+def _rasterize_compare_mask(
+    polygons: list[np.ndarray],
+    bbox_um: tuple[float, float, float, float],
+    pixel_size_um: float,
+) -> np.ndarray:
+    if not polygons:
+        xmin, ymin, xmax, ymax = bbox_um
+        width = max(1, int(np.ceil((xmax - xmin) / pixel_size_um)))
+        height = max(1, int(np.ceil((ymax - ymin) / pixel_size_um)))
+        return np.zeros((height, width), dtype=np.uint8)
+    return rasterize_polygons(polygons, pixel_size_um=pixel_size_um, bbox_um=bbox_um).mask
+
+
+def _bias_mask(mask: np.ndarray, bias_um: float, pixel_size_um: float) -> np.ndarray:
+    """Apply an isotropic morphological bias to a binary mask."""
+    radius_px = int(round(abs(float(bias_um)) / float(pixel_size_um)))
+    if radius_px <= 0:
+        return mask
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * radius_px + 1, 2 * radius_px + 1)
+    )
+    if bias_um > 0:
+        return cv2.dilate(mask, kernel)
+    return cv2.erode(mask, kernel)
+
+
+def _raster_xor_area_um2(
+    design_mask: np.ndarray,
+    printed_mask: np.ndarray,
+    bias_um: float,
+    pixel_size_um: float,
+) -> float:
+    biased = _bias_mask(design_mask, bias_um, pixel_size_um)
+    xor = np.logical_xor(biased > 0, printed_mask > 0)
+    return float(np.count_nonzero(xor)) * float(pixel_size_um) * float(pixel_size_um)
 
 
 def _buffer_geometry(geom: Polygon | MultiPolygon, bias_um: float) -> Polygon | MultiPolygon:
@@ -420,6 +470,7 @@ def compare_gds_files(
     sweep_simplify_tolerance_um: float = 0.002,
 ) -> GdsCompareResult:
     """Compute XOR metrics and best-fit global bias between two GDS files."""
+    del sweep_simplify_tolerance_um  # retained for call-site compatibility
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -443,21 +494,21 @@ def compare_gds_files(
     sweep_bias = _sweep_biases(bias_min_um, bias_max_um, bias_step_um, max_steps=max_sweep_steps)
     sweep_xor_area = np.zeros_like(sweep_bias)
 
-    # Pre-simplify geom_a if it has many vertices, to speed up the buffer sweep.
-    # Using the GDS manufacturing grid (sweep_simplify_tolerance_um) as tolerance
-    # preserves shape accuracy while dramatically reducing vertex count.
-    geom_a_sweep = (
-        geom_a.simplify(sweep_simplify_tolerance_um, preserve_topology=True)
-        if sweep_simplify_tolerance_um > 0
-        else geom_a
+    union_bounds = union_geom.bounds if not union_geom.is_empty else geom_a.bounds
+    pad_um = max(abs(float(bias_min_um)), abs(float(bias_max_um)), 0.0) + 0.05
+    compare_bbox = (
+        float(union_bounds[0] - pad_um),
+        float(union_bounds[1] - pad_um),
+        float(union_bounds[2] + pad_um),
+        float(union_bounds[3] + pad_um),
     )
-    if geom_a_sweep.is_empty:
-        geom_a_sweep = geom_a  # fallback if simplification collapses geometry
-
+    compare_pitch_um = _compare_raster_pitch_um(compare_bbox)
+    design_mask = _rasterize_compare_mask(polys_a, compare_bbox, compare_pitch_um)
+    printed_mask = _rasterize_compare_mask(polys_b, compare_bbox, compare_pitch_um)
     for i, bias in enumerate(sweep_bias):
-        biased_design = _buffer_geometry(geom_a_sweep, float(bias))
-        xor_b = biased_design.symmetric_difference(geom_b)
-        sweep_xor_area[i] = _geometry_area(xor_b)
+        sweep_xor_area[i] = _raster_xor_area_um2(
+            design_mask, printed_mask, float(bias), compare_pitch_um
+        )
 
     best_idx = int(np.argmin(sweep_xor_area))
     best_bias = float(sweep_bias[best_idx])
@@ -551,9 +602,22 @@ def compare_gds_files(
                 if ga.is_empty and gb.is_empty:
                     continue
 
+                xmin, _, _, ymax = compare_bbox
+                col0 = int(np.floor((x0 - xmin) / compare_pitch_um))
+                col1 = int(np.ceil((x0 + tx - xmin) / compare_pitch_um))
+                row0 = int(np.floor((ymax - (y0 + ty)) / compare_pitch_um))
+                row1 = int(np.ceil((ymax - y0) / compare_pitch_um))
+                col0 = max(0, col0)
+                row0 = max(0, row0)
+                col1 = min(design_mask.shape[1], max(col0 + 1, col1))
+                row1 = min(design_mask.shape[0], max(row0 + 1, row1))
+                tile_design = design_mask[row0:row1, col0:col1]
+                tile_printed = printed_mask[row0:row1, col0:col1]
                 tile_xor = np.array(
                     [
-                        _geometry_area(_buffer_geometry(ga, float(b)).symmetric_difference(gb))
+                        _raster_xor_area_um2(
+                            tile_design, tile_printed, float(b), compare_pitch_um
+                        )
                         for b in sweep_bias
                     ],
                     dtype=np.float64,
