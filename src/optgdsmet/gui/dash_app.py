@@ -78,6 +78,18 @@ def _try_float(value: Any) -> float | None:
         return None
 
 
+def _format_metric_value(value: Any) -> str:
+    parsed = _try_float(value)
+    if parsed is None or not np.isfinite(parsed):
+        return str(value)
+    magnitude = abs(parsed)
+    if magnitude >= 100.0:
+        return f"{parsed:.1f}"
+    if magnitude >= 1.0:
+        return f"{parsed:.3f}"
+    return f"{parsed:.4f}"
+
+
 def _build_marker_ids(count: int, corner_mode: str) -> list[str]:
     out: list[str] = []
     for idx in range(count):
@@ -163,6 +175,7 @@ def _empty_figure(title: str) -> Any:
         yaxis={"visible": False},
         margin={"l": 24, "r": 24, "t": 48, "b": 24},
         height=320,
+        autosize=True,
     )
     return fig
 
@@ -219,7 +232,7 @@ def _build_marker_figure(
     )
     fig.update_layout(
         template="plotly_white",
-        title="Marker Selection: click a marker to edit it in the zoom panel",
+        title="Click a marker to edit",
         annotations=[
             {
                 "x": float(m["x"]) + 20.0,
@@ -236,6 +249,7 @@ def _build_marker_figure(
         margin={"l": 24, "r": 24, "t": 56, "b": 24},
         dragmode=False,
         height=700,
+        autosize=True,
         clickmode="event+select",
         uirevision="marker-selector",
     )
@@ -292,9 +306,10 @@ def _build_zoom_figure(
     )
     fig.update_layout(
         template="plotly_white",
-        title=f"Zoom edit: {selected['id']} (click next marker in full image when done)",
+        title=f"Zoom: {selected['id']}",
         margin={"l": 24, "r": 24, "t": 52, "b": 24},
         height=320,
+        autosize=True,
         dragmode=False,
         shapes=[handle],
         uirevision=f"zoom-editor-{active_marker_idx}",
@@ -342,10 +357,62 @@ def _metric_lookup(rows: list[dict[str, str]]) -> dict[str, str]:
     return {str(row.get("metric", "")): str(row.get("value", "")) for row in rows}
 
 
-def _encode_image(path: Path) -> str:
-    raw = path.read_bytes()
-    ext = path.suffix.lower().lstrip(".") or "png"
-    return f"data:image/{ext};base64,{base64.b64encode(raw).decode('ascii')}"
+def _encode_image(path: Path, max_side_px: int | None = None) -> str:
+    if max_side_px is None:
+        raw = path.read_bytes()
+        ext = path.suffix.lower().lstrip(".") or "png"
+        if ext == "jpg":
+            ext = "jpeg"
+        return f"data:image/{ext};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if image is None:
+        raise ValueError(f"Failed to read preview image: {path}")
+    height, width = image.shape[:2]
+    longest = max(height, width)
+    if longest > max_side_px:
+        scale = float(max_side_px) / float(longest)
+        image = cv2.resize(
+            image,
+            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, encoded = cv2.imencode(".png", image)
+    if not ok:
+        raise ValueError(f"Failed to encode preview for {path}")
+    payload = base64.b64encode(encoded.tobytes()).decode("ascii")
+    return f"data:image/png;base64,{payload}"
+
+
+def _encode_preview_image(path: Path) -> str:
+    image = load_microscope_image(path)
+    ok, encoded = cv2.imencode(".png", image)
+    if not ok:
+        raise ValueError(f"Failed to encode preview for {path}")
+    payload = base64.b64encode(encoded.tobytes()).decode("ascii")
+    return f"data:image/png;base64,{payload}"
+
+
+def _demo_session(image_path: Path, label: str) -> tuple[dict[str, str] | None, str]:
+    gds_path = Path("examples/design.gds")
+    config_path = _DEFAULT_CONFIG
+    missing = [str(path) for path in (image_path, gds_path, config_path) if not path.exists()]
+    if missing:
+        return None, "Marker status: demo assets missing: " + ", ".join(missing)
+    session_tag = datetime.now(UTC).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
+    session_dir = _SESSION_ROOT / session_tag
+    session_dir.mkdir(parents=True, exist_ok=True)
+    return (
+        {
+            "session_key": session_tag,
+            "session_dir": str(session_dir),
+            "image_path": str(image_path),
+            "gds_path": str(gds_path),
+            "config_path": str(config_path),
+            "demo_label": label,
+        },
+        f"Marker status: {label} demo loaded. Click Detect Markers.",
+    )
 
 
 def _resolve_pipeline_out_dir(
@@ -725,15 +792,10 @@ def _build_results_views(out_dir: Path, html: Any, dash_table: Any, dcc: Any) ->
             continue
         cards.append(
             html.Div(
-                style={
-                    "backgroundColor": "rgba(255,255,255,0.82)",
-                    "padding": "10px 12px",
-                    "borderRadius": "8px",
-                    "minWidth": "140px",
-                },
+                className="metric-card",
                 children=[
-                    html.Div(label, style={"fontSize": "12px", "color": "#475569"}),
-                    html.Div(f"{raw}", style={"fontSize": "18px", "fontWeight": "bold"}),
+                    html.Div(label, className="label"),
+                    html.Div(_format_metric_value(raw), className="value"),
                 ],
             )
         )
@@ -774,41 +836,31 @@ def _build_results_views(out_dir: Path, html: Any, dash_table: Any, dcc: Any) ->
             ],
         )
 
-    for candidate in (
-        _table("Fabrication Metrics Summary", metrics_rows),
-        _table("Edge Distance Stats", edge_rows),
-        _table("Measurement Confidence", confidence_rows),
-        _table("GDS Compare Metrics", compare_rows),
-        _table("Per-Feature Metrics (sample)", per_feature_rows, limit=80),
-    ):
-        if candidate is not None:
-            summary_blocks.append(candidate)
+    detail_tables = [
+        candidate
+        for candidate in (
+            _table("Fabrication Metrics Summary", metrics_rows),
+            _table("Edge Distance Stats", edge_rows),
+            _table("Measurement Confidence", confidence_rows),
+            _table("GDS Compare Metrics", compare_rows),
+            _table("Per-Feature Metrics (sample)", per_feature_rows, limit=80),
+        )
+        if candidate is not None
+    ]
+    if detail_tables:
+        summary_blocks.append(
+            html.Details(
+                [
+                    html.Summary("Detailed metric tables"),
+                    *detail_tables,
+                ],
+                open=False,
+                style={"marginTop": "12px"},
+            )
+        )
 
     chart_cards: list[Any] = []
     if go is not None:
-        metric_values: list[tuple[str, float]] = []
-        for row in metrics_rows:
-            key = str(row.get("metric", ""))
-            val = _try_float(row.get("value"))
-            if key and val is not None:
-                metric_values.append((key, val))
-        if metric_values:
-            fig = go.Figure(
-                go.Bar(
-                    x=[k for k, _ in metric_values],
-                    y=[v for _, v in metric_values],
-                    marker={"color": "#0284c7"},
-                )
-            )
-            fig.update_layout(
-                template="plotly_white",
-                title="Metrics Summary",
-                xaxis={"tickangle": -30},
-                margin={"l": 40, "r": 20, "t": 44, "b": 80},
-                height=340,
-            )
-            chart_cards.append(dcc.Graph(figure=fig, config={"displayModeBar": False}))
-
         cd_rows = _read_csv_rows(out_dir / "metrology" / "cd_feature_metrics.csv")
         cd_bias = [_try_float(row.get("width_bias_um")) for row in cd_rows]
         cd_bias = [v for v in cd_bias if v is not None]
@@ -895,7 +947,6 @@ def _build_results_views(out_dir: Path, html: Any, dash_table: Any, dcc: Any) ->
         ("Design Raster", out_dir / "debug" / "gds_ingested.png"),
         ("Sim Geometry Bitmap", out_dir / "simulation" / "geometry_bitmap.png"),
         ("Edge Distance Map", out_dir / "metrology" / "edge_distance_map.png"),
-        ("Residual Quiver", out_dir / "registration" / "residuals_quiver.png"),
         ("Local CD Bias Map", out_dir / "metrology" / "local_cd_bias_map.png"),
         ("Local Gap Bias Map", out_dir / "metrology" / "local_gap_bias_map.png"),
         ("XOR vs Bias", out_dir / "metrology" / "compare" / "xor_vs_bias.png"),
@@ -909,7 +960,10 @@ def _build_results_views(out_dir: Path, html: Any, dash_table: Any, dcc: Any) ->
                 style={"backgroundColor": "rgba(255,255,255,0.65)", "padding": "8px", "borderRadius": "8px"},
                 children=[
                     html.Div(title, style={"fontWeight": "bold", "marginBottom": "4px"}),
-                    html.Img(src=_encode_image(path), style={"width": "100%", "borderRadius": "6px"}),
+                    html.Img(
+                        src=_encode_image(path, max_side_px=1400),
+                        style={"width": "100%", "borderRadius": "6px"},
+                    ),
                     html.Div(str(path), style={"fontSize": "12px", "marginTop": "4px"}),
                 ],
             )
@@ -967,226 +1021,284 @@ def build_app() -> Any:
     if go is None:  # pragma: no cover - optional GUI dependency
         raise RuntimeError("Plotly is required for GUI rendering. Run: uv sync --extra gui")
 
-    app = Dash(__name__, title="optgdsmet")
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    app = Dash(__name__, title="optgdsmet", assets_folder=str(assets_dir))
+    upload_style = {
+        "border": "1.5px dashed #94a3b8",
+        "borderRadius": "12px",
+        "padding": "18px 12px",
+        "textAlign": "center",
+        "backgroundColor": "#f8fafc",
+        "minHeight": "72px",
+    }
     app.layout = html.Div(
-        style={
-            "minHeight": "100vh",
-            "background": "linear-gradient(140deg, #f8fbff 0%, #eef8f5 55%, #fff8ef 100%)",
-            "padding": "24px 28px 28px 28px",
-            "fontFamily": "ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif",
-            "color": "#0f172a",
-        },
+        className="app-shell",
         children=[
-            html.H2("optgdsmet", style={"marginTop": "0", "marginBottom": "6px"}),
             html.Div(
-                "Design-to-fabrication compare step: upload a microscope image and GDS, "
-                "detect and optionally drag-adjust fiducials, then register, compare, and "
-                "export a loop handoff for the next stage.",
-                style={"marginBottom": "8px"},
-            ),
-            html.Div(
-                "1 Upload  →  2 Detect markers  →  3 Adjust overlay  →  4 Run compare  →  5 Review metrics",
-                style={"marginBottom": "14px", "fontWeight": "bold", "color": "#0f766e"},
-            ),
-            html.Div(
-                style={"display": "grid", "gridTemplateColumns": "1fr 1fr 1fr 1fr", "gap": "12px"},
+                className="app-header",
                 children=[
-                    dcc.Upload(
-                        id="upload-image",
-                        children=html.Div(["Drop or click: ", html.B("Microscope Image")]),
-                        style={
-                            "border": "2px dashed #7a8aa1",
-                            "borderRadius": "10px",
-                            "padding": "16px",
-                            "textAlign": "center",
-                            "backgroundColor": "rgba(255,255,255,0.7)",
-                        },
+                    html.Div(
+                        [
+                            html.H1("optgdsmet"),
+                            html.P(
+                                "Compare a fabricated microscope image against the design GDS, "
+                                "then export a loop handoff for the next stage."
+                            ),
+                        ]
                     ),
-                    dcc.Upload(
-                        id="upload-gds",
-                        children=html.Div(["Drop or click: ", html.B("GDS File")]),
-                        style={
-                            "border": "2px dashed #7a8aa1",
-                            "borderRadius": "10px",
-                            "padding": "16px",
-                            "textAlign": "center",
-                            "backgroundColor": "rgba(255,255,255,0.7)",
-                        },
-                    ),
-                    dcc.Upload(
-                        id="upload-config",
-                        children=html.Div(
-                            [
-                                "Optional drop: ",
-                                html.B("Config YAML"),
-                                html.Div("(defaults to examples/config.yaml)"),
-                            ]
-                        ),
-                        style={
-                            "border": "2px dashed #7a8aa1",
-                            "borderRadius": "10px",
-                            "padding": "16px",
-                            "textAlign": "center",
-                            "backgroundColor": "rgba(255,255,255,0.7)",
-                        },
-                    ),
-                    dcc.Upload(
-                        id="upload-sim",
-                        children=html.Div(
-                            [
-                                "Optional drop: ",
-                                html.B("Simulation Script"),
-                                html.Div("(Python file, used by Run Sim)"),
-                            ]
-                        ),
-                        style={
-                            "border": "2px dashed #7a8aa1",
-                            "borderRadius": "10px",
-                            "padding": "16px",
-                            "textAlign": "center",
-                            "backgroundColor": "rgba(255,255,255,0.7)",
-                        },
-                    ),
+                    html.Div("1 Upload  →  2 Detect  →  3 Run  →  4 Review"),
                 ],
-            ),
-            html.Div(
-                style={
-                    "display": "grid",
-                    "gridTemplateColumns": "minmax(280px, 1fr) auto auto auto auto auto",
-                    "gap": "10px",
-                    "marginTop": "12px",
-                    "alignItems": "center",
-                },
-                children=[
-                    dcc.Input(
-                        id="out-dir-input",
-                        type="text",
-                        value="out/gui_run",
-                        style={
-                            "width": "100%",
-                            "padding": "10px",
-                            "borderRadius": "8px",
-                            "border": "1px solid #8aa0b8",
-                        },
-                    ),
-                    html.Button("Load Demo", id="load-demo-btn", n_clicks=0),
-                    html.Button("Detect Markers", id="detect-btn", n_clicks=0),
-                    html.Button("Run Pipeline", id="run-btn", n_clicks=0),
-                    html.Button("Extract Geometry", id="extract-geometry-btn", n_clicks=0),
-                    html.Button("Run Sim", id="run-sim-btn", n_clicks=0),
-                ],
-            ),
-            dcc.Checklist(
-                id="options-checklist",
-                options=[
-                    {"label": "Skip manual marker adjustment", "value": "skip_manual"},
-                    {"label": "Enable CD/gap extraction", "value": "enable_cd"},
-                    {"label": "Auto-correct image before detection/registration", "value": "auto_correct"},
-                ],
-                value=["enable_cd"],
-                style={"marginTop": "10px"},
             ),
             html.Pre(
                 id="detect-status",
                 children="Marker status: waiting for uploads.",
-                style={
-                    "whiteSpace": "pre-wrap",
-                    "backgroundColor": "rgba(15,23,42,0.86)",
-                    "color": "#f8fafc",
-                    "padding": "12px",
-                    "borderRadius": "8px",
-                    "marginTop": "12px",
-                },
+                className="status-box",
             ),
-            html.Pre(
-                id="sim-status",
-                children="Simulation status: upload a sim script, extract geometry, then run.",
-                style={
-                    "whiteSpace": "pre-wrap",
-                    "backgroundColor": "rgba(15,23,42,0.86)",
-                    "color": "#f8fafc",
-                    "padding": "12px",
-                    "borderRadius": "8px",
-                    "marginTop": "10px",
-                },
-            ),
-            html.Div(
-                style={"display": "grid", "gridTemplateColumns": "2fr 1fr", "gap": "14px"},
+            dcc.Tabs(
+                id="main-tabs",
+                value="upload",
+                className="step-tabs",
                 children=[
-                    dcc.Graph(
-                        id="fiducial-graph",
-                        figure=_empty_figure("Upload files and click Detect Markers."),
-                        config={
-                            "editable": False,
-                            "scrollZoom": False,
-                            "doubleClick": False,
-                            "displayModeBar": False,
-                        },
+                    dcc.Tab(
+                        label="1 Upload",
+                        value="upload",
+                        children=[
+                            html.Div(
+                                className="panel",
+                                children=[
+                                    html.H2("Load a design and image"),
+                                    html.Div(
+                                        className="upload-grid",
+                                        children=[
+                                            dcc.Upload(
+                                                id="upload-image",
+                                                children=html.Div(["Drop or click: ", html.B("Microscope Image")]),
+                                                style=upload_style,
+                                            ),
+                                            dcc.Upload(
+                                                id="upload-gds",
+                                                children=html.Div(["Drop or click: ", html.B("GDS File")]),
+                                                style=upload_style,
+                                            ),
+                                            dcc.Upload(
+                                                id="upload-config",
+                                                children=html.Div(
+                                                    [
+                                                        "Optional: ",
+                                                        html.B("Config YAML"),
+                                                        html.Div("(defaults to examples/config.yaml)"),
+                                                    ]
+                                                ),
+                                                style=upload_style,
+                                            ),
+                                            html.Div(
+                                                className="panel",
+                                                style={"marginTop": "0"},
+                                                children=[
+                                                    html.Div("Demo assets", style={"fontWeight": "bold"}),
+                                                    html.Div(
+                                                        className="action-row",
+                                                        children=[
+                                                            html.Button("Load SEM Demo", id="load-demo-btn", n_clicks=0),
+                                                            html.Button(
+                                                                "Load Optical Demo",
+                                                                id="load-optical-btn",
+                                                                n_clicks=0,
+                                                            ),
+                                                        ],
+                                                    ),
+                                                ],
+                                            ),
+                                        ],
+                                    ),
+                                    html.Div(id="asset-preview", className="preview-grid", style={"marginTop": "14px"}),
+                                ],
+                            )
+                        ],
                     ),
-                    dcc.Graph(
-                        id="zoom-graph",
-                        figure=_empty_figure("Zoom preview appears here."),
-                        config={
-                            "editable": True,
-                            "edits": {"shapePosition": True},
-                            "scrollZoom": False,
-                            "doubleClick": False,
-                            "displayModeBar": False,
-                        },
+                    dcc.Tab(
+                        label="2 Detect",
+                        value="detect",
+                        children=[
+                            html.Div(
+                                className="panel",
+                                children=[
+                                    html.H2("Detect and adjust fiducials"),
+                                    html.Div(
+                                        className="action-row",
+                                        children=[
+                                            html.Button("Detect Markers", id="detect-btn", n_clicks=0),
+                                        ],
+                                    ),
+                                    html.Div(
+                                        className="detect-grid",
+                                        style={"marginTop": "12px"},
+                                        children=[
+                                            dcc.Graph(
+                                                id="fiducial-graph",
+                                                figure=_empty_figure("Load assets and click Detect Markers."),
+                                                style={"width": "100%", "maxWidth": "100%"},
+                                                config={
+                                                    "editable": False,
+                                                    "scrollZoom": False,
+                                                    "doubleClick": False,
+                                                    "displayModeBar": False,
+                                                },
+                                            ),
+                                            dcc.Graph(
+                                                id="zoom-graph",
+                                                figure=_empty_figure("Zoom preview appears here."),
+                                                style={"width": "100%", "maxWidth": "100%"},
+                                                config={
+                                                    "editable": True,
+                                                    "edits": {
+                                                        "shapePosition": True,
+                                                        "titleText": False,
+                                                        "annotationPosition": False,
+                                                    },
+                                                    "scrollZoom": False,
+                                                    "doubleClick": False,
+                                                    "displayModeBar": False,
+                                                },
+                                            ),
+                                        ],
+                                    ),
+                                    html.Div(
+                                        className="panel",
+                                        children=[
+                                            html.Div(
+                                                "Current Marker Coordinates",
+                                                style={"fontWeight": "bold", "marginBottom": "6px"},
+                                            ),
+                                            html.Div(id="marker-table"),
+                                        ],
+                                    ),
+                                ],
+                            )
+                        ],
+                    ),
+                    dcc.Tab(
+                        label="3 Run",
+                        value="run",
+                        children=[
+                            html.Div(
+                                className="panel",
+                                children=[
+                                    html.H2("Register and compare"),
+                                    html.Div(
+                                        className="action-row",
+                                        children=[
+                                            dcc.Input(
+                                                id="out-dir-input",
+                                                type="text",
+                                                value="out/gui_run",
+                                                style={
+                                                    "minWidth": "280px",
+                                                    "padding": "8px 10px",
+                                                    "borderRadius": "10px",
+                                                    "border": "1px solid #cbd5e1",
+                                                },
+                                            ),
+                                            html.Button("Run Pipeline", id="run-btn", n_clicks=0),
+                                        ],
+                                    ),
+                                    dcc.Checklist(
+                                        id="options-checklist",
+                                        options=[
+                                            {"label": "Skip manual marker adjustment", "value": "skip_manual"},
+                                            {"label": "Enable CD/gap extraction", "value": "enable_cd"},
+                                            {
+                                                "label": "Auto-correct image before detection/registration",
+                                                "value": "auto_correct",
+                                            },
+                                        ],
+                                        value=["enable_cd"],
+                                        style={"marginTop": "10px"},
+                                    ),
+                                    html.Div("Run Progress", style={"fontWeight": "bold", "marginTop": "14px"}),
+                                    html.Div(
+                                        style={
+                                            "width": "100%",
+                                            "height": "16px",
+                                            "backgroundColor": "#e2e8f0",
+                                            "borderRadius": "6px",
+                                            "overflow": "hidden",
+                                            "marginTop": "8px",
+                                        },
+                                        children=[html.Div(id="run-progress-bar", style=_progress_bar_style(0.0))],
+                                    ),
+                                    html.Div(
+                                        "0%",
+                                        id="run-progress-label",
+                                        style={"marginTop": "6px", "fontWeight": "bold"},
+                                    ),
+                                    html.Pre(
+                                        id="run-status",
+                                        children="Pipeline status: idle.",
+                                        className="status-box",
+                                    ),
+                                ],
+                            )
+                        ],
+                    ),
+                    dcc.Tab(
+                        label="4 Review",
+                        value="review",
+                        children=[
+                            html.Div(
+                                className="panel",
+                                children=[
+                                    html.H2("Overlay and metrics"),
+                                    html.Div(id="results-summary"),
+                                    html.Div(
+                                        id="results-images",
+                                        className="review-grid",
+                                        style={"marginTop": "12px"},
+                                    ),
+                                ],
+                            )
+                        ],
+                    ),
+                    dcc.Tab(
+                        label="Advanced sim",
+                        value="sim",
+                        children=[
+                            html.Div(
+                                className="panel",
+                                children=[
+                                    html.H2("Optional performance hook"),
+                                    html.P(
+                                        "Extract a geometry bitmap from a finished compare run, "
+                                        "then execute a user-supplied simulation script."
+                                    ),
+                                    dcc.Upload(
+                                        id="upload-sim",
+                                        children=html.Div(
+                                            [
+                                                "Optional drop: ",
+                                                html.B("Simulation Script"),
+                                                html.Div("(Python file, used by Run Sim)"),
+                                            ]
+                                        ),
+                                        style=upload_style,
+                                    ),
+                                    html.Div(
+                                        className="action-row",
+                                        children=[
+                                            html.Button("Extract Geometry", id="extract-geometry-btn", n_clicks=0),
+                                            html.Button("Run Sim", id="run-sim-btn", n_clicks=0),
+                                        ],
+                                    ),
+                                    html.Pre(
+                                        id="sim-status",
+                                        children="Simulation status: upload a sim script, extract geometry, then run.",
+                                        className="status-box",
+                                    ),
+                                ],
+                            )
+                        ],
                     ),
                 ],
-            ),
-            html.Div(
-                style={
-                    "backgroundColor": "rgba(255,255,255,0.72)",
-                    "padding": "10px",
-                    "borderRadius": "8px",
-                    "marginTop": "10px",
-                },
-                children=[
-                    html.Div("Current Marker Coordinates", style={"fontWeight": "bold", "marginBottom": "6px"}),
-                    html.Div(id="marker-table"),
-                ],
-            ),
-            html.Div(
-                style={
-                    "backgroundColor": "rgba(255,255,255,0.72)",
-                    "padding": "10px",
-                    "borderRadius": "8px",
-                    "marginTop": "10px",
-                },
-                children=[
-                    html.Div("Run Progress", style={"fontWeight": "bold", "marginBottom": "8px"}),
-                    html.Div(
-                        style={
-                            "width": "100%",
-                            "height": "16px",
-                            "backgroundColor": "#e2e8f0",
-                            "borderRadius": "6px",
-                            "overflow": "hidden",
-                        },
-                        children=[html.Div(id="run-progress-bar", style=_progress_bar_style(0.0))],
-                    ),
-                    html.Div("0%", id="run-progress-label", style={"marginTop": "6px", "fontWeight": "bold"}),
-                    html.Pre(
-                        id="run-status",
-                        children="Pipeline status: idle.",
-                        style={
-                            "whiteSpace": "pre-wrap",
-                            "backgroundColor": "rgba(15,23,42,0.86)",
-                            "color": "#f8fafc",
-                            "padding": "12px",
-                            "borderRadius": "8px",
-                            "marginTop": "8px",
-                        },
-                    ),
-                ],
-            ),
-            html.H3("Results", style={"marginBottom": "8px", "marginTop": "14px"}),
-            html.Div(id="results-summary"),
-            html.Div(
-                id="results-images",
-                style={"display": "grid", "gridTemplateColumns": "1fr 1fr 1fr", "gap": "10px"},
             ),
             dcc.Store(id="session-store"),
             dcc.Store(id="markers-store"),
@@ -1252,7 +1364,7 @@ def build_app() -> Any:
                     no_update,
                     no_update,
                     no_update,
-                    "Marker status: upload both microscope image and GDS, or click Load Demo.",
+                    "Marker status: upload both microscope image and GDS, or load a demo.",
                     no_update,
                 )
             try:
@@ -1410,32 +1522,127 @@ def build_app() -> Any:
 
     @app.callback(
         Output("session-store", "data", allow_duplicate=True),
+        Output("markers-store", "data", allow_duplicate=True),
+        Output("active-marker-store", "data", allow_duplicate=True),
+        Output("zoom-anchor-store", "data", allow_duplicate=True),
+        Output("fiducial-graph", "figure", allow_duplicate=True),
+        Output("zoom-graph", "figure", allow_duplicate=True),
         Output("detect-status", "children", allow_duplicate=True),
+        Output("marker-table", "children", allow_duplicate=True),
         Input("load-demo-btn", "n_clicks"),
+        Input("load-optical-btn", "n_clicks"),
         prevent_initial_call=True,
     )
-    def load_demo_assets(n_clicks: int) -> tuple[Any, str]:
-        if n_clicks <= 0:
-            raise PreventUpdate
-        image_path = Path("examples/img_001.tif")
-        gds_path = Path("examples/design.gds")
-        config_path = _DEFAULT_CONFIG
-        missing = [str(path) for path in (image_path, gds_path, config_path) if not path.exists()]
-        if missing:
-            return no_update, "Marker status: demo assets missing: " + ", ".join(missing)
-        session_tag = datetime.now(UTC).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
-        session_dir = _SESSION_ROOT / session_tag
-        session_dir.mkdir(parents=True, exist_ok=True)
+    def load_demo_assets(
+        _sem_clicks: int,
+        _optical_clicks: int,
+    ) -> tuple[Any, Any, Any, Any, Any, Any, str, Any]:
+        trigger = callback_context.triggered[0]["prop_id"].split(".")[0]
+        if trigger == "load-optical-btn":
+            session, status = _demo_session(Path("examples/img_002.bmp"), "Optical")
+        else:
+            session, status = _demo_session(Path("examples/img_001.tif"), "SEM")
+        empty_table = html.Div("No marker coordinates available yet.")
+        if session is None:
+            return (
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                status,
+                no_update,
+            )
         return (
-            {
-                "session_key": session_tag,
-                "session_dir": str(session_dir),
-                "image_path": str(image_path),
-                "gds_path": str(gds_path),
-                "config_path": str(config_path),
-            },
-            "Marker status: demo assets loaded. Click Detect Markers.",
+            session,
+            None,
+            None,
+            None,
+            _empty_figure("Load assets and click Detect Markers."),
+            _empty_figure("Zoom preview appears here."),
+            status,
+            empty_table,
         )
+
+    @app.callback(
+        Output("asset-preview", "children"),
+        Input("session-store", "data"),
+        Input("upload-image", "contents"),
+        Input("upload-image", "filename"),
+        Input("upload-gds", "filename"),
+        Input("upload-config", "filename"),
+    )
+    def update_asset_preview(
+        session: dict[str, Any] | None,
+        image_contents: str | None,
+        image_name: str | None,
+        gds_name: str | None,
+        config_name: str | None,
+    ) -> Any:
+        cards: list[Any] = []
+        preview_src = None
+        caption = "No image loaded yet."
+        try:
+            if image_contents:
+                preview_src = image_contents
+                caption = image_name or "Uploaded microscope image"
+            elif session and session.get("image_path"):
+                preview_src = _encode_preview_image(Path(str(session["image_path"])))
+                caption = str(session.get("demo_label") or Path(str(session["image_path"])).name)
+        except Exception as exc:
+            caption = f"Preview unavailable: {exc}"
+        if preview_src:
+            cards.append(
+                html.Div(
+                    className="panel",
+                    style={"marginTop": "0"},
+                    children=[
+                        html.Div(caption, style={"fontWeight": "bold", "marginBottom": "8px"}),
+                        html.Img(src=preview_src, style={"width": "100%", "borderRadius": "10px"}),
+                    ],
+                )
+            )
+        meta_lines = [
+            f"Image: {image_name or (session or {}).get('image_path') or 'not selected'}",
+            f"GDS: {gds_name or (session or {}).get('gds_path') or 'not selected'}",
+            f"Config: {config_name or (session or {}).get('config_path') or 'examples/config.yaml'}",
+        ]
+        cards.append(
+            html.Div(
+                className="panel",
+                style={"marginTop": "0"},
+                children=[html.Div(line) for line in meta_lines],
+            )
+        )
+        return cards
+
+    @app.callback(
+        Output("main-tabs", "value"),
+        Input("load-demo-btn", "n_clicks"),
+        Input("load-optical-btn", "n_clicks"),
+        Input("detect-status", "children"),
+        Input("run-status", "children"),
+        prevent_initial_call=True,
+    )
+    def advance_step_tab(
+        _sem_clicks: int,
+        _optical_clicks: int,
+        detect_status: str | None,
+        run_status: str | None,
+    ) -> str:
+        trigger = callback_context.triggered[0]["prop_id"].split(".")[0]
+        if trigger in {"load-demo-btn", "load-optical-btn"}:
+            return "detect"
+        if trigger == "detect-status" and detect_status and "detected" in detect_status.lower():
+            return "detect"
+        if trigger == "run-status" and run_status:
+            lowered = run_status.lower()
+            if "started job" in lowered or "status: running" in lowered:
+                return "run"
+            if "finished successfully" in lowered or "run finished successfully" in lowered:
+                return "review"
+        raise PreventUpdate
 
     @app.callback(
         Output("run-store", "data"),

@@ -213,12 +213,14 @@ Launch:
 uv run optgdsmet-gui --host 127.0.0.1 --port 8050
 ```
 
-Then open `http://127.0.0.1:8050` in a browser:
+Then open `http://127.0.0.1:8050` in a browser. The GUI walks through four steps:
 
-- Drag/drop microscope image and GDS file.
-- Click **Detect Markers**.
-- Optionally drag fiducial circles to adjust centers while using the zoom panel.
-- Click **Run Pipeline** to execute registration + metrology and preview result artifacts/metrics.
+1. **Upload** a microscope image and GDS, or load the SEM demo (`img_001.tif`) or optical demo (`img_002.bmp`).
+2. **Detect** fiducials, then optionally drag marker centers in the zoom panel.
+3. **Run** registration and metrology.
+4. **Review** overlay quality, compare metrics, and the loop handoff path.
+
+Performance estimation stays on the Advanced sim tab: extract a geometry bitmap, then run a user-supplied simulation script.
 
 ## Robustness Flags
 
