@@ -15,6 +15,7 @@ MODULES = [
     "optgdsmet.vision.fiducials",
     "optgdsmet.vision.synthetic",
     "optgdsmet.registration.alignment",
+    "optgdsmet.registration.quality",
     "optgdsmet.metrology.metrics",
     "optgdsmet.metrology.gds_compare",
     "optgdsmet.metrology.edge_cd",
