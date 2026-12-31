@@ -1,20 +1,13 @@
 # Notebooks
 
-Notebook-based guides for running and understanding `optgdsmet`.
+Runnable tutorials for `optgdsmet`.
 
-## Notebook Index
+1. `00_setup_and_quickstart.ipynb` — install, run the SEM demo, inspect the overlay and handoff.
+2. `01_stage_by_stage_pipeline.ipynb` — detection, registration, compare, and CD as separate steps.
+3. `02_interpreting_outputs_and_tuning.ipynb` — how to read overlay residual, IoU, CD bias, and common flags.
 
-1. `notebooks/00_setup_and_quickstart.ipynb`
-- Minimal setup and end-to-end quickstart runs.
+Open the notebooks from the repository root. First install:
 
-2. `notebooks/01_stage_by_stage_pipeline.ipynb`
-- Step-by-step commands for detect/register/qc/extract/compare/cd.
-
-3. `notebooks/02_interpreting_outputs_and_tuning.ipynb`
-- How to read outputs and tune robustness flags.
-
-## Usage
-
-- Open in Jupyter Lab/Notebook from repo root.
-- Commands in cells assume paths relative to the repository root.
-- First run: `uv sync --extra dev`.
+```bash
+uv sync --extra dev
+```
