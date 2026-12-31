@@ -4,10 +4,10 @@
 
 `optgdsmet` is a deterministic Python pipeline that:
 
-- aligns optical or SEM microscope images to a GDS layout using cross-in-box fiducials,
+- aligns optical or SEM microscope images to a GDS layout, using cross-in-box fiducials when they are present and contour matching when they are missing or weak,
 - warps the image into GDS coordinate space,
 - computes fabrication fidelity metrology (edge distances, CD/gap bias, XOR area, corner rounding),
-- emits structured per-feature and summary CSV reports, QC overlays, and an HTML report.
+- emits structured per-feature and summary CSV reports, QC overlays, an HTML report, and `loop_handoff.json`.
 
 No machine learning is used. Everything is deterministic given the same inputs and config.
 
@@ -54,7 +54,8 @@ Image + GDS + config
 [Step 1]  Preprocess image → detect fiducials (cross-in-box template matching)
       │
       ▼
-[Step 2]  Match fiducials 2D → GDS µm → estimate affine transform (RANSAC)
+[Step 2]  If at least three fiducials match: affine/similarity fit, then contour refine if overlay improves
+          If fewer than three fiducials: contour / directionality registration
           → warp image into GDS coordinate frame
           → measure overlay edge residual and fiducial-triangle consistency
           → optionally refine with ECC if overlay residual is high
@@ -107,11 +108,13 @@ Write loop_handoff.json for the next design/fab/image/compare stage
 
 1. Match image-space fiducials (pixels) to GDS-space fiducials (µm) using Hungarian assignment gated at 75% of max distance.
 2. Estimate affine (or similarity) transform `M` (3×3) via RANSAC. `M` maps image pixels → GDS µm.
-3. Optionally apply ECC (Enhanced Correlation Coefficient) refinement to sub-pixel accuracy.
-4. Optionally apply weighted robust re-fit using per-fiducial quality scores.
-5. Warp the preprocessed image onto the GDS raster grid using `cv2.warpAffine` with `WARP_INVERSE_MAP` so every pixel in the output canvas is pulled from the correct source location.
-6. Compute signed edge distances between the warped Canny-like edges and the GDS design boundary.
-7. Write per-tile local edge-bias map.
+3. If at least three fiducials are available, use that pose as a coarse helper, then try contour refinement and keep it when overlay residual improves.
+4. If fewer than three fiducials are available, register from directionality maps and contour matching.
+5. Optionally apply ECC (Enhanced Correlation Coefficient) refinement. Auto ECC runs when median overlay residual is above 0.20 µm and is kept only if the residual does not worsen.
+6. Optionally apply weighted robust re-fit using per-fiducial quality scores.
+7. Warp the preprocessed image onto the GDS raster grid using `cv2.warpAffine` with `WARP_INVERSE_MAP` so every pixel in the output canvas is pulled from the correct source location.
+8. Compute signed edge distances between the warped Canny-like edges and the GDS design boundary.
+9. Write per-tile local edge-bias map.
 
 **Outputs (Step 2):**
 
@@ -420,13 +423,16 @@ thresholds:
 ```
 src/optgdsmet/
 ├── cli/          main.py — argument parsing + 6-step orchestration
+├── pipeline.py   — AnalysisRequest, run_analysis, loop_handoff.json
 ├── config.py     — load_config(), FiducialSpec, pipeline config dataclasses
+├── synth.py      — phenomenological SEM and phase-contrast generator
 ├── gds/          layout.py, rasterize.py, fiducials.py
 ├── geometry/     frame.py — GdsFrame pixel↔µm coordinate helpers
+├── gui/          dash_app.py — stepwise compare GUI
 ├── io/           files.py, metadata.py
 ├── metrology/    edge_cd.py, edge_distance.py, gds_compare.py,
 │                 local_maps.py, metrics.py, printed.py
-├── registration/ alignment.py — RANSAC, ECC, warpAffine, validate_alignment
+├── registration/ alignment.py, contour.py, quality.py
 ├── reports/      outputs.py, qc.py
 └── vision/       fiducials.py, microscope.py, synthetic.py
 ```
@@ -435,11 +441,13 @@ src/optgdsmet/
 
 ## 9. How to Interpret Outputs
 
-**Registration quality** (`registration/transform.json`):
+**Registration quality** (`registration/transform.json`, `loop_handoff.json`):
 
-- `rms_um` — RMS of all fiducial residuals. Ideally < 0.5 µm for a well-aligned 3-mark run.
-- `rms_inliers_um` — RMS of RANSAC inliers. For a 3-point exact affine this is typically < 0.001 µm.
-- `inlier_count` / `num_points` — all or nearly all fiducials should be inliers.
+- `overlay_median_edge_residual_um` — median distance from detected image edges to the design boundary after warp. This is the primary alignment metric. On the SEM demo it is about 0.14 µm.
+- `overlay_p95_edge_residual_um` — 95th-percentile overlay residual. SEM edge bloom can keep this higher than the median.
+- `triangle_scale_ratio` / `triangle_angle_error_deg` — consistency of the three-fiducial triangle after the fit.
+- `rms_um` — RMS of fiducial residuals. A 3-point affine can drive this near zero even when the overlay is imperfect, so do not use it alone.
+- `inlier_count` / `num_points` — all or nearly all fiducials should be inliers when marks are used.
 
 **Alignment visualisation** (`registration/residuals_quiver.png`, `qc/qc_report.html`):
 
@@ -453,7 +461,7 @@ src/optgdsmet/
 
 **XOR / global bias** (`metrology/compare/compare_metrics.csv`):
 
-- `iou > 0.85` and `dice > 0.90` indicate good geometric fidelity.
+- IoU and Dice compare printed geometry with the design. They measure process fidelity, not alignment. A well-aligned but process-shifted print can land near IoU 0.5, as on the lab demo.
 - `best_fit_bias_um` is the single most robust number for process bias; its sign convention matches `edge_distance_signed_mean_um`.
 
 **CD bias** (`metrology/cd_metrics.csv`):
