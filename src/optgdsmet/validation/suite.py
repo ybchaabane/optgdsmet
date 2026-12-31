@@ -17,6 +17,11 @@ import numpy as np
 from optgdsmet.pipeline import AnalysisRequest, run_analysis
 from optgdsmet.synth import SyntheticSpec, generate_synthetic_demo
 from optgdsmet.validation.metrics import score_analysis_run
+from optgdsmet.validation.uncertainty import (
+    rasterization_floor,
+    run_pixel_calibration_checks,
+    summarize_uncertainty_sources,
+)
 
 Modality = Literal["sem", "phase"]
 SuiteMode = Literal["smoke", "full"]
@@ -148,6 +153,13 @@ def full_cases() -> list[ValidationCase]:
                 ("2", replace(NOMINAL_SPEC, bias_px=2)),
             ],
         ),
+        (
+            "missing_fiducials",
+            [
+                ("present", NOMINAL_SPEC),
+                ("missing", replace(NOMINAL_SPEC, with_fiducials=False)),
+            ],
+        ),
     ]
     for factor, values in sweeps:
         for value, spec in values:
@@ -210,7 +222,7 @@ def run_case(case: ValidationCase, out_root: Path) -> dict[str, Any]:
                 gds=demo_dir / "design.gds",
                 config=demo_dir / "config.yaml",
                 out=analysis_dir,
-                enable_cd=False,
+                enable_cd=case.family == "nominal",
             )
         )
         record.update(score_analysis_run(demo_dir, analysis_dir, case.modality))
@@ -279,10 +291,16 @@ def summarize_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
         ]
         pose = _numeric(factor_rows, "pose_rms_um")
         process = _numeric(factor_rows, "process_iou")
+        device = _numeric(factor_rows, "device_iou")
+        edge = _numeric(factor_rows, "edge_bias_median_um")
         sensitivity[factor] = {
             "pose_rms_range_um": None if pose.size == 0 else float(np.max(pose) - np.min(pose)),
             "process_iou_range": (
                 None if process.size == 0 else float(np.max(process) - np.min(process))
+            ),
+            "device_iou_range": None if device.size == 0 else float(np.max(device) - np.min(device)),
+            "edge_bias_median_range_um": (
+                None if edge.size == 0 else float(np.max(edge) - np.min(edge))
             ),
             "n": int(len(factor_rows)),
         }
@@ -295,12 +313,17 @@ def summarize_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "pose_rms_um": _bias("pose_rms_um"),
             "landmark_rms_um": _bias("landmark_rms_um"),
             "process_iou": _bias("process_iou"),
+            "device_iou": _bias("device_iou"),
+            "edge_bias_median_um": _bias("edge_bias_median_um"),
             "heldout_right_median_um": _bias("heldout_right_median_um"),
+            "split_fit_right_median_um": _bias("split_fit_right_median_um"),
         },
         "repeatability": {
             "pose_rms_um": _repeat("pose_rms_um"),
             "landmark_rms_um": _repeat("landmark_rms_um"),
             "process_iou": _repeat("process_iou"),
+            "device_iou": _repeat("device_iou"),
+            "edge_bias_median_um": _repeat("edge_bias_median_um"),
         },
         "sensitivity": sensitivity,
         "notes": [
@@ -317,7 +340,7 @@ def _plot_sweeps(rows: list[dict[str, Any]], out_dir: Path) -> list[str]:
     sweep_rows = [row for row in rows if row.get("family") == "sweep" and row.get("status") == "ok"]
     factors = sorted({str(row.get("factor")) for row in sweep_rows})
     for factor in factors:
-        fig, axes = plt.subplots(1, 2, figsize=(8.4, 3.4), constrained_layout=True)
+        fig, axes = plt.subplots(1, 3, figsize=(11.2, 3.4), constrained_layout=True)
         for modality, marker in (("sem", "o"), ("phase", "s")):
             subset = [
                 row
@@ -325,14 +348,24 @@ def _plot_sweeps(rows: list[dict[str, Any]], out_dir: Path) -> list[str]:
                 if row.get("factor") == factor and row.get("modality") == modality
             ]
             labels = [str(row.get("factor_value")) for row in subset]
-            pose = [row.get("pose_rms_um") for row in subset]
-            process = [row.get("process_iou") for row in subset]
-            axes[0].plot(labels, pose, marker=marker, label=modality)
-            axes[1].plot(labels, process, marker=marker, label=modality)
+            axes[0].plot(
+                labels, [row.get("pose_rms_um") for row in subset], marker=marker, label=modality
+            )
+            axes[1].plot(
+                labels, [row.get("device_iou") for row in subset], marker=marker, label=modality
+            )
+            axes[2].plot(
+                labels,
+                [row.get("edge_bias_median_um") for row in subset],
+                marker=marker,
+                label=modality,
+            )
         axes[0].set_title(f"{factor}: pose RMS")
         axes[0].set_ylabel("µm")
-        axes[1].set_title(f"{factor}: process IoU")
+        axes[1].set_title(f"{factor}: device IoU")
         axes[1].set_ylabel("IoU")
+        axes[2].set_title(f"{factor}: edge-bias median")
+        axes[2].set_ylabel("µm")
         for axis in axes:
             axis.grid(True, alpha=0.3)
             axis.legend()
@@ -365,6 +398,7 @@ def lock_acceptance(rows: list[dict[str, Any]], margin_frac: float = 0.15) -> di
     landmark = _numeric(nominal, "landmark_rms_um")
     process = _numeric(nominal, "process_iou")
     heldout = _numeric(nominal, "heldout_right_median_um")
+    split = _numeric(nominal, "split_fit_right_median_um")
     if pose.size == 0 or process.size == 0:
         raise ValueError("nominal results are required before locking acceptance limits")
 
@@ -386,6 +420,7 @@ def lock_acceptance(rows: list[dict[str, Any]], margin_frac: float = 0.15) -> di
         "pose_rms_um_max": _upper(pose),
         "landmark_rms_um_max": _upper(landmark),
         "heldout_right_median_um_max": _upper(heldout),
+        "split_fit_right_median_um_max": _upper(split),
         "process_iou_min": _lower(process),
         "notes": [
             "Limits apply to synthetic nominal cases only.",
@@ -429,4 +464,19 @@ def run_validation_suite(out_dir: Path, mode: SuiteMode = "full") -> dict[str, A
             json.dumps(acceptance, indent=2) + "\n", encoding="utf-8"
         )
         summary["acceptance"] = acceptance
+        pixel_rows = run_pixel_calibration_checks(out_dir / "uncertainty")
+        (out_dir / "uncertainty_pixel.json").write_text(
+            json.dumps(pixel_rows, indent=2), encoding="utf-8"
+        )
+        nominal_sem = next(row for row in rows if row.get("name") == "nominal_sem_fid")
+        raster_floor = rasterization_floor(
+            Path(nominal_sem["demo_dir"]),
+            float(nominal_sem["analysis_pixel_size_um"]),
+        )
+        uncertainty = summarize_uncertainty_sources(rows, pixel_rows, raster_floor)
+        (out_dir / "uncertainty.json").write_text(
+            json.dumps(uncertainty, indent=2), encoding="utf-8"
+        )
+        summary["uncertainty"] = uncertainty
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary

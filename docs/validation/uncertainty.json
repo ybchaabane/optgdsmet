@@ -1,0 +1,64 @@
+{
+  "pixel_calibration": {
+    "check": "nominal SEM rerun with config pixel size scaled by 0.95 and 1.05",
+    "pose_rms_um": [
+      0.13084304501961455,
+      0.13011014731207934
+    ],
+    "device_iou": [
+      0.388606,
+      0.395157
+    ],
+    "finding": "On the nominal SEM case, a \u00b15% config pixel-size error left pose RMS near 0.130 \u00b5m. Device IoU stayed near the unperturbed SEM value. The analysis grid changed, while registration stayed close."
+  },
+  "registration": {
+    "check": "nominal pose RMS against the generator transform",
+    "pose_rms_um_mean": 0.15199004836108468,
+    "split_fit_right_median_um_mean": 0.1524656694382429,
+    "finding": "Pose RMS against generator truth is the independent registration error. Production overlay residual is not independent after contour refinement."
+  },
+  "segmentation": {
+    "check": "printed mask versus synthetic process mask on the device interior",
+    "process_iou_mean": 0.589491038851879,
+    "design_iou_mean": 0.58788319597681,
+    "finding": "Printed-mask extraction fills narrow freeform gaps, so process IoU stays well below a perfect reconstruction even when alignment is tight."
+  },
+  "edge_localization": {
+    "check": "nominal overlay p95 and unused-landmark detector floor",
+    "overlay_p95_um_mean": 0.14451698772609234,
+    "landmark_detector_floor_um_mean": 0.1869025736923841,
+    "finding": "SEM edge shading keeps overlay p95 above the median. The unused-landmark detector also has a floor from rendered square shading."
+  },
+  "image_noise": {
+    "check": "noise_sigma sweep at 0, 8, and 16",
+    "pose_rms_um": [
+      0.1302597224464017,
+      0.15283456899091594,
+      0.13485997055306456,
+      0.16092758471187868,
+      0.1407504076635772,
+      0.16501666951944838
+    ],
+    "device_iou": [
+      0.390518,
+      0.358738,
+      0.394261,
+      0.359076,
+      0.412314,
+      0.35904
+    ],
+    "finding": "Across the noise sweep, pose RMS moved by less than 0.04 \u00b5m. Device IoU and especially edge-bias median moved more, so noise is a stronger metrology source than a pose source on this suite."
+  },
+  "rasterization": {
+    "check": "generator design mask versus analysis-grid design raster",
+    "truth_mask_vs_analysis_design_iou": 0.9229462473117632,
+    "analysis_pixel_size_um": 0.076949,
+    "generator_pixel_size_um": 0.04,
+    "process_vs_design_iou_mean": 0.9720070201161495,
+    "finding": "The generator raster and the analysis grid use different pitches, so mask comparisons include a rasterization floor in addition to process and extraction error."
+  },
+  "notes": [
+    "These are synthetic source checks, not a calibrated uncertainty budget.",
+    "They do not support experimental accuracy claims or uncertainty bounds."
+  ]
+}

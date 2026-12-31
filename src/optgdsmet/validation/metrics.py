@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 from typing import Any
@@ -9,12 +10,18 @@ from typing import Any
 import cv2
 import numpy as np
 
+from optgdsmet.config import load_config
 from optgdsmet.gds.layout import read_gds_polygons
 from optgdsmet.gds.rasterize import compute_bbox_from_polygons, rasterize_polygons
 from optgdsmet.geometry.frame import GdsFrame
-from optgdsmet.registration.alignment import points_apply_transform, warp_image_to_gds
+from optgdsmet.registration.alignment import (
+    estimate_affine_ransac,
+    points_apply_transform,
+    warp_image_to_gds,
+)
 from optgdsmet.registration.contour import register_fiducial_free
 from optgdsmet.registration.quality import measure_overlay_quality
+from optgdsmet.vision.fiducials import detect_fiducials
 from optgdsmet.vision.microscope import load_microscope_image
 
 _DEVICE_SPLIT_X_UM = 65.0
@@ -228,6 +235,85 @@ def heldout_overlay_scores(
     }
 
 
+def _read_metric_map(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows:
+        return {}
+    if {"metric_name", "value"}.issubset(rows[0]):
+        return {str(row["metric_name"]): str(row["value"]) for row in rows}
+    if {"metric", "value"}.issubset(rows[0]):
+        return {str(row["metric"]): str(row["value"]) for row in rows}
+    return {}
+
+
+def _optional_float(raw: str | None) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return _finite(float(raw))
+    except ValueError:
+        return None
+
+
+def read_pipeline_metrics(analysis_dir: Path) -> dict[str, float | None]:
+    """Read existing pipeline metrology scores from one analysis run."""
+    summary = _read_metric_map(Path(analysis_dir) / "metrics_summary.csv")
+    edges = _read_metric_map(Path(analysis_dir) / "metrology" / "edge_distance_stats.csv")
+    return {
+        "device_iou": _optional_float(summary.get("iou")),
+        "edge_bias_median_um": _optional_float(
+            summary.get("edge_distance_signed_median_um") or edges.get("signed_median")
+        ),
+        "cd_bias_median_um": _optional_float(summary.get("cd_bias_median_um")),
+        "cd_feature_count": _optional_float(summary.get("cd_feature_count")),
+    }
+
+
+def _label_image_corners(points_px: np.ndarray) -> dict[str, np.ndarray]:
+    pts = np.asarray(points_px, dtype=np.float64)
+    if pts.shape[0] < 3:
+        raise ValueError("three fiducial detections are required")
+    order_x = np.argsort(pts[:, 0])
+    left = pts[order_x[:2]]
+    right = pts[order_x[-1]]
+    top_left = left[np.argmin(left[:, 1])]
+    bottom_left = left[np.argmax(left[:, 1])]
+    return {"TL": top_left, "BL": bottom_left, "BR": right}
+
+
+def fiducial_affine_init(
+    image: np.ndarray,
+    config_path: Path,
+    fiducials_um: dict[str, list[float] | tuple[float, float]],
+) -> np.ndarray | None:
+    """Estimate a fiducial-only affine transform, without contour refinement."""
+    if len(fiducials_um) < 3:
+        return None
+    cfg = load_config(config_path)
+    detections = detect_fiducials(image, cfg.fiducial_spec)
+    if len(detections) < 3:
+        return None
+    detected = np.asarray([[det.x_px, det.y_px] for det in detections[:3]], dtype=np.float64)
+    labeled = _label_image_corners(detected)
+    image_pts = []
+    gds_pts = []
+    for name in ("TL", "BL", "BR"):
+        if name not in fiducials_um:
+            return None
+        image_pts.append(labeled[name])
+        gds_pts.append(np.asarray(fiducials_um[name], dtype=np.float64))
+    fit = estimate_affine_ransac(
+        np.asarray(image_pts, dtype=np.float64),
+        np.asarray(gds_pts, dtype=np.float64),
+        ids=["TL", "BL", "BR"],
+        model="affine",
+    )
+    return fit.transform_px_to_um
+
+
 def split_contour_scores(
     image: np.ndarray,
     polygons: list[np.ndarray],
@@ -316,9 +402,11 @@ def score_analysis_run(
         ),
         "overlay_p95_um": _finite(float(transform.get("overlay_p95_edge_residual_um", float("nan")))),
         "fiducial_rms_um": _finite(float(transform.get("rms_um", float("nan")))),
+        "analysis_pixel_size_um": float(frame.pixel_size_um),
     }
     scores.update(pose_error_um(image.shape, estimated, truth_tf))
     scores.update(heldout_overlay_scores(warped, design.mask, frame))
+    scores.update(read_pipeline_metrics(analysis_dir))
 
     landmarks = truth.get("landmarks_um") or {}
     if landmarks and transform_full_path.exists():
@@ -337,13 +425,21 @@ def score_analysis_run(
             scores["landmark_detector_floor_um"] = floor.get("landmark_rms_um")
             scores["landmark_detector_found"] = floor.get("landmark_count_found")
 
+    split_init = None
+    if truth.get("has_fiducials"):
+        split_init = fiducial_affine_init(
+            image,
+            demo_dir / "config.yaml",
+            truth.get("fiducials_um") or {},
+        )
+    scores["split_fit_init"] = "fiducial" if split_init is not None else "coarse"
     scores.update(
         split_contour_scores(
             image=image,
             polygons=polygons,
             bbox_um=bbox,
             pixel_size_um=frame.pixel_size_um,
-            initial_transform_px_to_um=estimated,
+            initial_transform_px_to_um=split_init,
         )
     )
 

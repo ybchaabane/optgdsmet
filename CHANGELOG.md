@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add a synthetic validation suite with pose, unused-landmark, and held-out contour checks, plus documented sweeps, repeatability, and degraded cases.
+- Record pipeline device IoU and edge bias on every validation case, run CD on the nominal cases, and add bounded checks for pixel calibration, registration, segmentation, edge localization, noise, and rasterization.
 
 ## 0.1.0 — 2026-12-31
 

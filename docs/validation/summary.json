@@ -1,73 +1,114 @@
 {
-  "n_cases": 60,
-  "n_ok": 60,
+  "n_cases": 64,
+  "n_ok": 64,
   "failed_cases": [],
   "systematic_bias": {
     "pose_rms_um": {
-      "mean": 0.15199170816578467,
+      "mean": 0.15199004836108468,
       "n": 4
     },
     "landmark_rms_um": {
-      "mean": 0.15682984807297742,
+      "mean": 0.15682824968761072,
       "n": 4
     },
     "process_iou": {
       "mean": 0.589491038851879,
       "n": 4
     },
+    "device_iou": {
+      "mean": 0.37637224999999996,
+      "n": 4
+    },
+    "edge_bias_median_um": {
+      "mean": 6.71065625,
+      "n": 4
+    },
     "heldout_right_median_um": {
       "mean": 0.018371572718024254,
+      "n": 4
+    },
+    "split_fit_right_median_um": {
+      "mean": 0.1524656694382429,
       "n": 4
     }
   },
   "repeatability": {
     "pose_rms_um": {
-      "std": 0.009978808991450212,
+      "std": 0.009978819944663849,
       "n": 6
     },
     "landmark_rms_um": {
-      "std": 0.04627346991304881,
+      "std": 0.04627378293117674,
       "n": 6
     },
     "process_iou": {
-      "std": 0.0226205227592742,
+      "std": 0.02262152942519077,
+      "n": 6
+    },
+    "device_iou": {
+      "std": 0.027589531169751085,
+      "n": 6
+    },
+    "edge_bias_median_um": {
+      "std": 0.19672175380818147,
       "n": 6
     }
   },
   "sensitivity": {
     "bias_px": {
-      "pose_rms_range_um": 0.06384683576672034,
+      "pose_rms_range_um": 0.06384521747854728,
       "process_iou_range": 0.2972765579465365,
+      "device_iou_range": 0.04175699999999999,
+      "edge_bias_median_range_um": 1.5137589999999994,
       "n": 6
     },
     "blur_sigma": {
-      "pose_rms_range_um": 0.15281162885995406,
+      "pose_rms_range_um": 0.15280870078221667,
       "process_iou_range": 0.031438076219167055,
+      "device_iou_range": 0.037168000000000034,
+      "edge_bias_median_range_um": 1.073378,
       "n": 6
     },
     "contrast": {
-      "pose_rms_range_um": 0.041781698540095016,
+      "pose_rms_range_um": 0.041776941341092014,
       "process_iou_range": 0.028435672595715444,
+      "device_iou_range": 0.03961700000000001,
+      "edge_bias_median_range_um": 1.3443569999999996,
       "n": 6
     },
+    "missing_fiducials": {
+      "pose_rms_range_um": 0.043103628973446495,
+      "process_iou_range": 0.02473039995755566,
+      "device_iou_range": 0.03429700000000002,
+      "edge_bias_median_range_um": 1.0700659999999997,
+      "n": 4
+    },
     "noise_sigma": {
-      "pose_rms_range_um": 0.03475708035736855,
+      "pose_rms_range_um": 0.03475694707304669,
       "process_iou_range": 0.024455023617621974,
+      "device_iou_range": 0.05357600000000001,
+      "edge_bias_median_range_um": 7.251372,
       "n": 6
     },
     "rotation_deg": {
       "pose_rms_range_um": 0.023668395290343203,
       "process_iou_range": 0.02474985943007757,
+      "device_iou_range": 0.03251399999999999,
+      "edge_bias_median_range_um": 2.3634250000000003,
       "n": 6
     },
     "scale": {
-      "pose_rms_range_um": 0.029947657787381343,
+      "pose_rms_range_um": 0.02994727443795492,
       "process_iou_range": 0.037520702181427334,
+      "device_iou_range": 0.06430000000000002,
+      "edge_bias_median_range_um": 1.0522810000000007,
       "n": 6
     },
     "translation_px": {
-      "pose_rms_range_um": 0.02276890366803816,
+      "pose_rms_range_um": 0.02276727926020594,
       "process_iou_range": 0.024414005859274668,
+      "device_iou_range": 0.031779999999999975,
+      "edge_bias_median_range_um": 0.22045899999999996,
       "n": 6
     }
   },
@@ -81,9 +122,88 @@
     "sweep_bias_px.png",
     "sweep_blur_sigma.png",
     "sweep_contrast.png",
+    "sweep_missing_fiducials.png",
     "sweep_noise_sigma.png",
     "sweep_rotation_deg.png",
     "sweep_scale.png",
     "sweep_translation_px.png"
-  ]
+  ],
+  "acceptance": {
+    "source": "nominal synthetic cases plus a small margin",
+    "margin_frac": 0.15,
+    "pose_rms_um_max": 0.1993678541328254,
+    "landmark_rms_um_max": 0.24013296321740832,
+    "heldout_right_median_um_max": 0.09348629087209702,
+    "split_fit_right_median_um_max": 0.32674121409654616,
+    "process_iou_min": 0.4903469716742151,
+    "notes": [
+      "Limits apply to synthetic nominal cases only.",
+      "They are not experimental accuracy specifications.",
+      "They are not calibrated measurement-uncertainty bounds."
+    ]
+  },
+  "uncertainty": {
+    "pixel_calibration": {
+      "check": "nominal SEM rerun with config pixel size scaled by 0.95 and 1.05",
+      "pose_rms_um": [
+        0.13084304501961455,
+        0.13011014731207934
+      ],
+      "device_iou": [
+        0.388606,
+        0.395157
+      ],
+      "finding": "On the nominal SEM case, a \u00b15% config pixel-size error left pose RMS near 0.130 \u00b5m. Device IoU stayed near the unperturbed SEM value. The analysis grid changed, while registration stayed close."
+    },
+    "registration": {
+      "check": "nominal pose RMS against the generator transform",
+      "pose_rms_um_mean": 0.15199004836108468,
+      "split_fit_right_median_um_mean": 0.1524656694382429,
+      "finding": "Pose RMS against generator truth is the independent registration error. Production overlay residual is not independent after contour refinement."
+    },
+    "segmentation": {
+      "check": "printed mask versus synthetic process mask on the device interior",
+      "process_iou_mean": 0.589491038851879,
+      "design_iou_mean": 0.58788319597681,
+      "finding": "Printed-mask extraction fills narrow freeform gaps, so process IoU stays well below a perfect reconstruction even when alignment is tight."
+    },
+    "edge_localization": {
+      "check": "nominal overlay p95 and unused-landmark detector floor",
+      "overlay_p95_um_mean": 0.14451698772609234,
+      "landmark_detector_floor_um_mean": 0.1869025736923841,
+      "finding": "SEM edge shading keeps overlay p95 above the median. The unused-landmark detector also has a floor from rendered square shading."
+    },
+    "image_noise": {
+      "check": "noise_sigma sweep at 0, 8, and 16",
+      "pose_rms_um": [
+        0.1302597224464017,
+        0.15283456899091594,
+        0.13485997055306456,
+        0.16092758471187868,
+        0.1407504076635772,
+        0.16501666951944838
+      ],
+      "device_iou": [
+        0.390518,
+        0.358738,
+        0.394261,
+        0.359076,
+        0.412314,
+        0.35904
+      ],
+      "finding": "Across the noise sweep, pose RMS moved by less than 0.04 \u00b5m. Device IoU and especially edge-bias median moved more, so noise is a stronger metrology source than a pose source on this suite."
+    },
+    "rasterization": {
+      "check": "generator design mask versus analysis-grid design raster",
+      "truth_mask_vs_analysis_design_iou": 0.9229462473117632,
+      "analysis_pixel_size_um": 0.076949,
+      "generator_pixel_size_um": 0.04,
+      "process_vs_design_iou_mean": 0.9720070201161495,
+      "finding": "The generator raster and the analysis grid use different pitches, so mask comparisons include a rasterization floor in addition to process and extraction error."
+    },
+    "notes": [
+      "These are synthetic source checks, not a calibrated uncertainty budget.",
+      "They do not support experimental accuracy claims or uncertainty bounds."
+    ]
+  }
 }

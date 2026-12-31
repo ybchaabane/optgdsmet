@@ -2,8 +2,9 @@
   "source": "nominal synthetic cases plus a small margin",
   "margin_frac": 0.15,
   "pose_rms_um_max": 0.1993678541328254,
-  "landmark_rms_um_max": 0.2401315219150305,
+  "landmark_rms_um_max": 0.24013296321740832,
   "heldout_right_median_um_max": 0.09348629087209702,
+  "split_fit_right_median_um_max": 0.32674121409654616,
   "process_iou_min": 0.4903469716742151,
   "notes": [
     "Limits apply to synthetic nominal cases only.",
