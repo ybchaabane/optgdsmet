@@ -14,3 +14,11 @@ jobs:
         run: uv sync --extra dev --extra gui
       - name: Test
         run: uv run pytest
+      - name: SEM demo
+        run: >
+          uv run optgdsmet run
+          --image examples/img_001.tif
+          --gds examples/design.gds
+          --config examples/config.yaml
+          --out out/sem_demo
+          --enable-cd
