@@ -3,6 +3,7 @@ name = "optgdsmet"
 version = "0.1.0"
 description = "Deterministic optical microscope to GDS alignment and fabrication metrology"
 readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
     "gdstk>=0.9.57",

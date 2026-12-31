@@ -56,12 +56,14 @@ Image + GDS + config
       ▼
 [Step 2]  Match fiducials 2D → GDS µm → estimate affine transform (RANSAC)
           → warp image into GDS coordinate frame
+          → measure overlay edge residual and fiducial-triangle consistency
+          → optionally refine with ECC if overlay residual is high
       │
       ▼
 [Step 3]  Generate QC HTML report (4 panels)
       │
       ▼
-[Step 4]  Threshold warped image → extract printed polygons → write GDS
+[Step 4]  Design-prior guided segmentation of the warped image → extract printed polygons → write GDS
       │
       ▼
 [Step 5]  Compare design GDS vs. printed GDS (XOR, bias sweep, corner/tip metrics)
@@ -71,6 +73,9 @@ Image + GDS + config
       │
       ▼
 Aggregate FabricationMetrics → metrics_summary.csv + metrics_per_feature.csv
+      │
+      ▼
+Write loop_handoff.json for the next design/fab/image/compare stage
 ```
 
 ---
@@ -213,9 +218,10 @@ Refreshed after Step 6 if CD metrology is run (adds confidence summary panel).
 
 After all steps, a `FabricationMetrics` dataclass is populated from all available results and written as top-level summaries:
 
-- `metrics_summary.csv` — one-row global aggregate
+- `metrics_summary.csv` — global aggregate as `metric_name,value` rows
 - `metrics_per_feature.csv` — per-feature breakdown
 - `metrics_metadata.json` — paths and scopes for all metric CSVs
+- `loop_handoff.json` — stable contract for the next loop stage
 
 ---
 
@@ -284,7 +290,8 @@ After all steps, a `FabricationMetrics` dataclass is populated from all availabl
 │
 ├── metrics_summary.csv
 ├── metrics_per_feature.csv
-└── metrics_metadata.json
+├── metrics_metadata.json
+└── loop_handoff.json
 ```
 
 ---

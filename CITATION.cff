@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+title: optgdsmet
+message: If you use this software, please cite it as below.
+type: software
+authors:
+  - family-names: Ben Chaabane
+    given-names: Yassine
+version: 0.1.0
+license: Apache-2.0
+abstract: >-
+  Deterministic pipeline for aligning microscope images to GDS layouts and
+  comparing fabricated geometry against the design.

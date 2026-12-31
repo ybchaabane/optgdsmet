@@ -1,8 +1,8 @@
 # optgdsmet
 
-Deterministic pipeline for aligning optical/SEM microscope images to GDS layouts and extracting fabrication metrology metrics.
+Deterministic compare step for a design → fabrication → image → metrology loop. It aligns optical/SEM microscope images to GDS layouts, compares fabricated geometry against the design, and writes a stable `loop_handoff.json` for the next stage.
 
-See [SPEC.md](SPEC.md) for the full pipeline specification, metrics definitions, and output directory documentation.
+See [SPEC.md](SPEC.md) for the full pipeline specification, metrics definitions, and output directory documentation. License: Apache-2.0. Citation metadata is in [CITATION.cff](CITATION.cff).
 
 ## Quickstart
 
@@ -97,10 +97,38 @@ out/run1/
 │   ├── qc_report.html
 │   └── qc_overlay.png
 │
-├── metrics_summary.csv             ← one-row FabricationMetrics aggregate
+├── metrics_summary.csv             ← FabricationMetrics aggregate (`metric_name,value`)
 ├── metrics_per_feature.csv
-└── metrics_metadata.json
+├── metrics_metadata.json
+└── loop_handoff.json               ← stable contract for the next loop stage
 ```
+
+## Loop / Python API
+
+`optgdsmet` is the compare piece in:
+
+```
+topopt / layout  →  fab  →  microscope image  →  optgdsmet  →  performance estimate  →  iterate
+```
+
+```python
+from pathlib import Path
+from optgdsmet.pipeline import AnalysisRequest, run_analysis
+
+result = run_analysis(
+    AnalysisRequest(
+        image=Path("examples/img_001.tif"),
+        gds=Path("examples/design.gds"),
+        config=Path("examples/config.yaml"),
+        out=Path("out/run1"),
+        enable_cd=True,
+    )
+)
+print(result.handoff_path)
+print(result.metrics.get("iou"))
+```
+
+Downstream tools should read `loop_handoff.json` rather than scraping the CLI log. Performance estimation remains an optional next stage: the GUI can still extract a geometry bitmap and run a user-supplied simulation script.
 
 ## Individual Sub-commands
 
@@ -198,7 +226,7 @@ Then open `http://127.0.0.1:8050` in a browser:
 - **Raster cache:** `gds-rasterize --cache-dir .cache/raster` — masks cached by pixel size + bbox + tag.
 - **Corner-fiducial detection mode** (3-mark SEM pattern):
     ```
-    detect-fiducials --corner-mode tl_bl_br --expected-count 3 --max-detections 3 --exclude-bottom-frac 0.08
+    detect-fiducials --corner-mode tl_bl_br --expected-count 3 --max-detections 3 --exclude-bottom-frac 0.0
     ```
     Tune `--expected-size-px` (try ~100) and `--min-score` (try ~0.40).
 - **ECC refinement:** `run --ecc-refine --ecc-iterations 120` (or set `ecc_refine: 1` in config).
