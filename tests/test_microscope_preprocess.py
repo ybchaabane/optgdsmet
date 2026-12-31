@@ -9,7 +9,6 @@ import pytest
 
 from optgdsmet.config import PreprocessingConfig, _parse_preprocessing_config
 from optgdsmet.vision.microscope import (
-    ImageCorrectionResult,
     _correct_flat_field_gaussian,
     _correct_flat_field_tophat,
     _correct_hot_pixels,
@@ -18,7 +17,6 @@ from optgdsmet.vision.microscope import (
     auto_correct_microscope_image,
     load_microscope_image,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers

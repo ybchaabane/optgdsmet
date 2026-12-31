@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,10 +101,9 @@ def _remove_scan_stripes(img: np.ndarray, axis: str = "row") -> np.ndarray:
     global_mean = float(np.mean(img_f))
 
     def _subtract_axis(arr: np.ndarray, along_rows: bool) -> np.ndarray:
-        if along_rows:
-            profile = arr.mean(axis=1, keepdims=True)  # shape (H, 1)
-        else:
-            profile = arr.mean(axis=0, keepdims=True)  # shape (1, W)
+        profile = (
+            arr.mean(axis=1, keepdims=True) if along_rows else arr.mean(axis=0, keepdims=True)
+        )
         return arr - profile + global_mean
 
     if axis in ("row", "both"):
